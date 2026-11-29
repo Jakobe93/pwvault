@@ -1,7 +1,8 @@
 NXT Vault (offline password manager for Windows)
 
 RUN IT
-  Double-click "NXT Vault.exe". No install, no account, no internet.
+  Double-click "NXT Vault.exe". No install, no account. The only thing that ever goes
+  online is the optional breach check, and only when you press it.
   First launch: Windows SmartScreen may say "Windows protected your PC"
   because the app isn't code-signed. Click "More info", then "Run anyway".
   You can put the .exe anywhere (e.g. C:\Apps\NXT Vault\) and pin it to Start/taskbar.
@@ -11,7 +12,21 @@ WHERE YOUR DATA LIVES
                        (change it in Settings > Vault file > Move, e.g. to a shared folder)
   This PC's settings:  %APPDATA%\NXT Vault\config.json
   This PC's PIN:       %APPDATA%\NXT Vault\pin.json   (never travels with the vault)
+  Windows Hello:       %APPDATA%\NXT Vault\hello.json (this PC only)
   Each save keeps the previous version as vault.nxtvault.bak next to it.
+
+QUICK SEARCH
+  Ctrl+Shift+Space from anywhere opens a search. Type, Enter copies the password, the window hides.
+  Closing the window keeps NXT Vault in the tray (right-click the tray icon > Quit to close it).
+  Turn it off in Settings > Quick search.
+
+AUTOMATIC BACKUPS
+  Settings > Vault file > Automatic backups: pick a folder (another drive, or a share on your
+  other PC). An encrypted copy goes there at most once an hour; the last 10 are kept.
+
+BREACH CHECK
+  Health tab > Check now. Sends only the first 5 characters of each password's SHA-1 hash to
+  haveibeenpwned.com, never the password. Nothing is sent unless you press the button.
 
 SECURITY
   AES-256-GCM, key from your master password via PBKDF2-SHA256 (600,000 rounds).

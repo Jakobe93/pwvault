@@ -48,6 +48,9 @@ impl Blob {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Preset { pub name: String, pub opts: GenOpts }
+
 fn d15() -> u32 { 15 }
 fn d30() -> u32 { 30 }
 
@@ -59,12 +62,14 @@ pub struct Settings {
     pub clip: u32,
     #[serde(default, rename = "lockHidden")]
     pub lock_hidden: bool,
+    #[serde(default, rename = "genPresets", skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<Preset>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { autolock: 15, clip: 30, lock_hidden: false, extra: Map::new() }
+        Settings { autolock: 15, clip: 30, lock_hidden: false, presets: vec![], extra: Map::new() }
     }
 }
 
@@ -87,6 +92,9 @@ pub struct Item {
     pub pw_at: f64,
     #[serde(default, deserialize_with = "string_map")]
     pub f: BTreeMap<String, String>,
+    /// Earlier passwords, newest first (kept up to 10).
+    #[serde(default, rename = "pwHistory", skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<PwOld>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -100,6 +108,13 @@ fn string_map<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String,
             other => Some((k, other.to_string())),
         })
         .collect())
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct PwOld {
+    pub v: String,
+    /// when it stopped being the password (ms)
+    pub t: f64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -281,12 +296,51 @@ pub fn rand_below(n: u32) -> u32 {
     }
 }
 
+/* ----------------------------------------------------------- breach check */
+
+/// SHA-1 of a password as upper-case hex, split into the 5-character prefix that is sent
+/// and the 35-character suffix that stays here (k-anonymity, as Have I Been Pwned expects).
+pub fn pwned_parts(pw: &str) -> (String, String) {
+    use sha1::Digest;
+    let h: String = sha1::Sha1::digest(pw.as_bytes()).iter().map(|b| format!("{b:02X}")).collect();
+    (h[..5].to_string(), h[5..].to_string())
+}
+/// Finds our suffix in a `/range/` response (`SUFFIX:COUNT` lines). Padding lines have count 0.
+pub fn pwned_count(range_body: &str, suffix: &str) -> u64 {
+    range_body.lines().filter_map(|l| l.trim().split_once(':')).find(|(s, _)| s.eq_ignore_ascii_case(suffix))
+        .and_then(|(_, c)| c.trim().parse().ok()).unwrap_or(0)
+}
+
+/* ---------------------------------------------------------- Windows Hello */
+
+/// Vault key wrapped with a key derived from a Windows Hello signature (TPM-held key).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct HelloWrap { pub v: u32, pub vsalt: String, pub challenge: String, pub iv: String, pub ct: String }
+fn hello_key(sig: &[u8]) -> Key {
+    use sha2::Digest;
+    let d = sha2::Sha256::digest([b"nxt-vault-hello-v1".as_slice(), sig].concat());
+    let mut k = Zeroizing::new([0u8; 32]);
+    k.copy_from_slice(&d);
+    k
+}
+pub fn hello_wrap(key: &[u8; 32], vault_salt: &[u8], challenge: &[u8], sig: &[u8]) -> HelloWrap {
+    let (iv, ct) = aes_encrypt(&hello_key(sig), &key[..]);
+    HelloWrap { v: 1, vsalt: b64(vault_salt), challenge: b64(challenge), iv: b64(&iv), ct: b64(&ct) }
+}
+pub fn hello_unwrap(w: &HelloWrap, sig: &[u8]) -> Option<Key> {
+    let raw = Zeroizing::new(aes_decrypt(&hello_key(sig), &unb64(&w.iv)?, &unb64(&w.ct)?)?);
+    if raw.len() != 32 { return None; }
+    let mut k = Zeroizing::new([0u8; 32]);
+    k.copy_from_slice(&raw);
+    Some(k)
+}
+
 /* --------------------------------------------------------------- generator */
 
 pub static WORDS_RAW: &str = include_str!("../assets/eff-words.txt");
 pub fn words() -> Vec<&'static str> { WORDS_RAW.split_whitespace().collect() }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct GenOpts { pub phrase: bool, pub len: u32, pub up: bool, pub lo: bool, pub dg: bool, pub sy: bool, pub amb: bool, pub words: u32, pub sep: char, pub cap: bool, pub num: bool }
 impl Default for GenOpts {
     fn default() -> Self { GenOpts { phrase: false, len: 20, up: true, lo: true, dg: true, sy: true, amb: false, words: 5, sep: '-', cap: true, num: true } }
@@ -763,6 +817,32 @@ mod tests {
         let (v2, _) = parse_text_list("Amazon\nuser: a\npass: b\nNetflix\nuser: c\npass: d\n");
         assert_eq!(v2.len(), 2);
         assert_eq!(v2[1].name, "Netflix");
+    }
+    #[test]
+    fn pwned_kanon() {
+        let (p, s) = pwned_parts("password");
+        assert_eq!(p, "5BAA6");
+        assert_eq!(s, "1E4C9B93F3F0682250B6CF8331B7EE68FD8");
+        assert_eq!(pwned_count("0018A45C4D1DEF81644B54AB7F969B88D65:1\r\n1E4C9B93F3F0682250B6CF8331B7EE68FD8:9545824\r\n", &s), 9545824);
+        assert_eq!(pwned_count("ABC:0", &s), 0);
+    }
+    #[test]
+    fn hello_roundtrip() {
+        let key = Zeroizing::new([7u8; 32]);
+        let w = hello_wrap(&key, b"salt", b"chal", b"signature-bytes");
+        assert!(hello_unwrap(&w, b"other").is_none());
+        assert_eq!(&hello_unwrap(&w, b"signature-bytes").unwrap()[..], &key[..]);
+    }
+    #[test]
+    fn history_roundtrip() {
+        let mut it = Item { id: "1".into(), kind: "login".into(), ..Default::default() };
+        it.history.push(PwOld { v: "old".into(), t: 1.0 });
+        let j = serde_json::to_string(&it).unwrap();
+        assert!(j.contains("pwHistory"));
+        let back: Item = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.history[0].v, "old");
+        let plain: Item = serde_json::from_str(r#"{"id":"2","type":"note"}"#).unwrap();
+        assert!(plain.history.is_empty());
     }
     #[test]
     fn totp_rfc6238() {

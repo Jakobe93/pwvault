@@ -1,6 +1,6 @@
 [package]
 name = "nxt-vault"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,7 @@ arboard = "3.7.0"
 base64 = "0.23.1"
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "accesskit", "clipboard", "links"] }
 getrandom = "0.4.3"
+global-hotkey = "0.10.0"
 hmac = "0.13.0"
 pbkdf2 = "0.13.0"
 rfd = "0.18.0"
@@ -16,6 +17,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.11.0"
 sha2 = "0.11.2"
+ureq = "3.5.2"
 zeroize = "1.9.2"
 
 [build-dependencies]
@@ -27,3 +29,7 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[target."cfg(windows)".dependencies]
+tray-icon = "0.27.0"
+windows = { version = "0.62.2", features = ["Foundation", "Security_Credentials", "Security_Cryptography", "Storage_Streams", "Win32_System_WinRT", "Win32_System_Com"] }

@@ -3,7 +3,7 @@
 //!   It can live anywhere, including a shared folder on another PC.
 //! - This PC's settings and PIN: `%APPDATA%\NXT Vault\`. The PIN never travels with the vault.
 
-use crate::core::{Blob, PinWrap};
+use crate::core::{Blob, HelloWrap, PinWrap};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,10 +20,21 @@ pub fn app_dir() -> PathBuf {
 }
 pub fn default_vault_path() -> PathBuf { home().join("Documents").join("NXT Vault").join("vault.nxtvault") }
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+fn yes() -> bool { true }
+
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Config {
     #[serde(default)]
     pub vault_path: Option<PathBuf>,
+    /// Automatic backups go here (this PC only); None = off.
+    #[serde(default)]
+    pub backup_dir: Option<PathBuf>,
+    /// Ctrl+Shift+Space quick search; keeps the app in the tray when the window is closed.
+    #[serde(default = "yes")]
+    pub quick: bool,
+}
+impl Default for Config {
+    fn default() -> Self { Config { vault_path: None, backup_dir: None, quick: true } }
 }
 impl Config {
     pub fn path(&self) -> PathBuf { self.vault_path.clone().unwrap_or_else(default_vault_path) }
@@ -63,8 +74,35 @@ pub fn write_pin(w: &PinWrap) {
 }
 pub fn clear_pin() { let _ = fs::remove_file(pin_path()); }
 
+fn hello_path() -> PathBuf { app_dir().join("hello.json") }
+pub fn read_hello() -> Option<HelloWrap> { fs::read(hello_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()) }
+pub fn write_hello(w: &HelloWrap) {
+    let _ = fs::create_dir_all(app_dir());
+    let _ = write_atomic(&hello_path(), &serde_json::to_vec(w).unwrap_or_default());
+}
+pub fn clear_hello() { let _ = fs::remove_file(hello_path()); }
+
+/// Writes a timestamped copy into `dir` at most once an hour; keeps the newest `keep`.
+pub fn auto_backup(dir: &Path, blob: &Blob, keep: usize) -> Result<bool, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("BACKUP FOLDER: {e}").to_uppercase())?;
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(dir).map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok()).map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with("nxt-vault-auto-") && n.ends_with(".nxtvault")).unwrap_or(false))
+        .filter_map(|p| fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (t, p))).collect();
+    files.sort();
+    if let Some((t, _)) = files.last() {
+        if t.elapsed().map(|e| e.as_secs() < 3600).unwrap_or(false) { return Ok(false); }
+    }
+    let stamp: String = blob.saved.clone().unwrap_or_default().chars().take(19).map(|c| if c == ':' || c == 'T' { '-' } else { c }).collect();
+    let name = dir.join(format!("nxt-vault-auto-{stamp}.nxtvault"));
+    write_atomic(&name, &serde_json::to_vec(blob).unwrap_or_default()).map_err(|e| format!("AUTO-BACKUP FAILED: {e}").to_uppercase())?;
+    files.push((std::time::SystemTime::now(), name));
+    while files.len() > keep { let (_, p) = files.remove(0); let _ = fs::remove_file(p); }
+    Ok(true)
+}
+
 pub fn open_folder(path: &Path) {
-    let dir = path.parent().unwrap_or(path);
+    let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
     #[cfg(windows)]
     { let _ = std::process::Command::new("explorer").arg(dir).spawn(); }
     #[cfg(not(windows))]

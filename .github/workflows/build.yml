@@ -1,9 +1,10 @@
-name: Build Windows app
+name: Build and release
 
+# Every push to main builds the Windows app and puts it on the Releases page
+# under the version in Cargo.toml (e.g. v0.3.0). Same version again = the zip is replaced.
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -31,8 +32,15 @@ jobs:
         with:
           name: NXT-Vault-windows
           path: dist/NXT-Vault-windows.zip
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/NXT-Vault-windows.zip
+      - name: Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if gh release view "$v" >/dev/null 2>&1; then
+            gh release upload "$v" dist/NXT-Vault-windows.zip --clobber
+          else
+            gh release create "$v" dist/NXT-Vault-windows.zip --target "$GITHUB_SHA" \
+              --title "NXT Vault ${v#v}" --notes-file packaging/RELEASE.md
+          fi

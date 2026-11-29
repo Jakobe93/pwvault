@@ -2,7 +2,9 @@
 //! NXT Vault: a small offline password manager for Windows.
 
 mod core;
+mod hello;
 mod store;
+mod tray;
 mod ui;
 
 fn main() -> eframe::Result {

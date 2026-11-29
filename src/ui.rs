@@ -4,9 +4,13 @@
 
 use crate::core::{self as c, FieldKind, GenOpts, Item, Key, Vault};
 use crate::store;
+use crate::{hello, tray};
+use global_hotkey::{hotkey::{Code, HotKey, Modifiers}, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use eframe::egui::{
     self, pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
-    Frame, Key as K, Layout, Margin, Pos2, Rect, Response, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit,
+    Frame, Key as K, Layout, ViewportCommand, Margin, Pos2, Rect, Response, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit,
     TextFormat, Ui, Vec2,
 };
 use std::collections::HashSet;
@@ -54,7 +58,7 @@ fn semi() -> FontFamily { FontFamily::Name("semi".into()) }
 
 /* ------------------------------------------------------------------- icons */
 #[derive(Clone, Copy, PartialEq)]
-enum Ic { Lock, Plus, Copy, Eye, EyeOff, Back, Chev, Star, StarFill, Edit, Trash, Dice, Search, Key, Grid, Heart, Sliders, Shield, Alert, Card, Wifi, Note, Ext, Check, Folder, Down, Up, Timer }
+enum Ic { Lock, Plus, Copy, Eye, EyeOff, Back, Chev, Star, StarFill, Edit, Trash, Dice, Search, Key, Grid, Heart, Sliders, Shield, Alert, Card, Wifi, Note, Ext, Check, Folder, Down, Up, Timer, ChevDown }
 
 fn paint_icon(p: &egui::Painter, r: Rect, ic: Ic, col: Color32) {
     let s = r.width() / 24.0;
@@ -93,6 +97,7 @@ fn paint_icon(p: &egui::Painter, r: Rect, ic: Ic, col: Color32) {
         }
         Ic::Back => line(&[(15.0, 5.0), (8.0, 12.0), (15.0, 19.0)]),
         Ic::Chev => line(&[(9.0, 5.0), (16.0, 12.0), (9.0, 19.0)]),
+        Ic::ChevDown => line(&[(5.0, 9.0), (12.0, 16.0), (19.0, 9.0)]),
         Ic::Star | Ic::StarFill => {
             let pts: Vec<Pos2> = (0..10).map(|i| { let a = -PI / 2.0 + i as f32 * PI / 5.0; let rad = if i % 2 == 0 { 9.5 } else { 4.2 }; pt(12.0 + rad * a.cos(), 12.6 + rad * a.sin()) }).collect();
             if ic == Ic::StarFill {
@@ -287,6 +292,7 @@ enum Dlg {
     Master { cur: String, new: String, new2: String, err: String },
     Wipe { typed: String, err: String },
     TextImport { text: String, skip: HashSet<String> },
+    SavePreset { name: String },
 }
 #[derive(Clone)]
 enum Act { Delete(String), ExportCsv, Restore(PathBuf), Wipe, TurnOffPin }
@@ -297,6 +303,8 @@ enum Job {
     PinGone(String),
     PinSet(Result<(), String>),
     MasterChanged(Result<(Key, Vec<u8>), String>),
+    HelloOn(Result<(), String>),
+    Breach(Result<BTreeMap<String, u64>, String>),
 }
 
 pub struct App {
@@ -315,6 +323,16 @@ pub struct App {
     clip_token: Arc<AtomicU64>,
     focus_search: bool,
     blocked: Option<String>,
+    hotkey: Option<GlobalHotKeyManager>,
+    hk_flag: Arc<AtomicBool>,
+    tray: Option<tray::Tray>,
+    tray_sig: Arc<AtomicU8>,
+    quick: bool,
+    allow_close: bool,
+    ctx: egui::Context,
+    breach: Option<BTreeMap<String, u64>>,
+    hist_open: bool,
+    hist_reveal: HashSet<usize>,
 }
 
 impl App {
@@ -326,18 +344,73 @@ impl App {
             tab: Tab::Vault, cat: "all".into(), q: String::new(), sel: None, detail: false, edit: None, reveal: HashSet::new(),
             gopts: GenOpts::default(), gen_out: String::new(), gen_hist: vec![], gen_count: 1, gen_batch: vec![], dlg: None, toast: None,
             last_input: Instant::now(), clip_token: Arc::new(AtomicU64::new(0)), focus_search: false, blocked: None,
+            hotkey: None, hk_flag: Arc::new(AtomicBool::new(false)), tray: None, tray_sig: Arc::new(AtomicU8::new(0)), quick: false, allow_close: false,
+            ctx: cc.egui_ctx.clone(), breach: None, hist_open: false, hist_reveal: HashSet::new(),
         };
         a.gen_out = c::generate(&a.gopts, &a.words);
+        a.setup_background();
         a
     }
     fn path(&self) -> PathBuf { self.cfg.path() }
     fn vault_exists(&self) -> bool { self.path().exists() }
     fn flash(&mut self, t: &str, bad: bool) { self.toast = Some((t.to_uppercase(), bad, Instant::now())); }
 
+    /* ------------------------------------------------- hotkey, tray, window */
+    fn setup_background(&mut self) {
+        if !self.cfg.quick {
+            if let Some(m) = self.hotkey.take() { let _ = m.unregister(HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space)); }
+            self.tray = None;
+            return;
+        }
+        if self.hotkey.is_none() {
+            if let Ok(m) = GlobalHotKeyManager::new() {
+                if m.register(HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space)).is_ok() {
+                    let (flag, ctx) = (self.hk_flag.clone(), self.ctx.clone());
+                    GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+                        if e.state == HotKeyState::Pressed { flag.store(true, Ordering::SeqCst); ctx.request_repaint(); }
+                    }));
+                    self.hotkey = Some(m);
+                }
+            }
+        }
+        if self.tray.is_none() { self.tray = tray::create(self.ctx.clone(), self.tray_sig.clone()); }
+    }
+    /// Closing the window hides it to the tray (only when there is a tray to come back from).
+    fn in_tray(&self) -> bool { self.cfg.quick && self.tray.is_some() }
+    fn show_window(&mut self) {
+        self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        self.ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+    fn show_quick(&mut self) {
+        self.show_window();
+        if self.edit.is_some() || self.dlg.is_some() { return; }
+        self.quick = true; self.tab = Tab::Vault; self.detail = false; self.q.clear(); self.cat = "all".into(); self.sel = None; self.focus_search = true;
+    }
+    fn hide_window(&mut self) {
+        self.quick = false;
+        if self.in_tray() { self.ctx.send_viewport_cmd(ViewportCommand::Visible(false)); } else { self.ctx.send_viewport_cmd(ViewportCommand::Minimized(true)); }
+    }
+    fn quick_copy(&mut self) {
+        let l = self.filtered();
+        let Some(it) = self.sel.as_ref().and_then(|id| l.iter().find(|x| &x.id == id)).or(l.first()).cloned() else { return };
+        let Some(k) = c::pw_field(&it.kind) else { return self.flash("THAT ITEM HAS NO PASSWORD", true) };
+        let Some(v) = it.f.get(k).cloned() else { return self.flash("THAT ITEM HAS NO PASSWORD", true) };
+        self.copy(&if k == "number" { c::digits(&v) } else { v }, &format!("{} · {}", if k == "number" { "CARD NUMBER" } else { "PASSWORD" }, it.name));
+        self.hide_window();
+    }
+    /// Weak / reused / old from the health check, plus breached from the last breach check.
+    fn all_flags(&self) -> BTreeMap<String, Vec<&'static str>> {
+        let mut f = c::health(self.items()).flags;
+        if let Some(b) = &self.breach { for (id, n) in b { if *n > 0 { f.entry(id.clone()).or_default().insert(0, "breached"); } } }
+        f
+    }
+
     fn lock(&mut self, note: &str) {
         self.sess = None; self.edit = None; self.dlg = None; self.detail = false; self.sel = None; self.reveal.clear();
         self.gen_hist.clear(); self.gen_batch.clear(); self.pw.clear(); self.pw2.clear(); self.pin.clear(); self.use_pw = false; self.blocked = None;
         self.note = note.into(); self.note_err = false; self.tab = Tab::Vault; self.q.clear();
+        self.breach = None; self.hist_open = false; self.hist_reveal.clear();
     }
 
     /* ---------------------------------------------------------- persistence */
@@ -360,8 +433,13 @@ impl App {
         }
         let blob = c::seal(&s.key, &s.salt, s.iter, &s.vault);
         match store::write_blob(&path, &blob) {
-            Ok(()) => s.loaded_saved = blob.saved.clone(),
+            Ok(()) => { s.loaded_saved = blob.saved.clone(); self.auto_backup(&blob); }
             Err(e) => self.toast = Some((e, true, Instant::now())),
+        }
+    }
+    fn auto_backup(&mut self, blob: &c::Blob) {
+        if let Some(dir) = self.cfg.backup_dir.clone() {
+            if let Err(e) = store::auto_backup(&dir, blob, 10) { self.toast = Some((e, true, Instant::now())); }
         }
     }
 
@@ -401,6 +479,8 @@ impl App {
                         if let Some(mut w) = store::read_pin() { if w.tries > 0 { w.tries = 0; store::write_pin(&w); } }
                         self.sess = Some(s); self.pw.clear(); self.pw2.clear(); self.pin.clear(); self.note.clear();
                         self.use_pw = false; self.last_input = Instant::now(); self.tab = Tab::Vault; self.cat = "all".into();
+                        if self.quick { self.focus_search = true; }
+                        if let Ok(Some(b)) = store::read_blob(&self.path()) { self.auto_backup(&b); }
                     }
                     Job::Wrong(m) => { self.note = m; self.note_err = true; self.pin.clear(); self.pw.clear(); }
                     Job::PinGone(m) => { self.note = m; self.note_err = true; self.pin.clear(); self.use_pw = true; }
@@ -408,11 +488,19 @@ impl App {
                         Ok(()) => { self.dlg = None; self.flash("PIN SET · WORKS ON THIS PC ONLY", false); }
                         Err(e) => if let Some(Dlg::SetPin { err, .. }) = &mut self.dlg { *err = e },
                     },
+                    Job::HelloOn(r) => match r {
+                        Ok(()) => self.flash("WINDOWS HELLO IS ON FOR THIS PC", false),
+                        Err(e) => self.flash(&e, true),
+                    },
+                    Job::Breach(r) => match r {
+                        Ok(m) => { let n = m.values().filter(|c| **c > 0).count(); self.breach = Some(m); self.flash(&if n == 0 { "NO PASSWORDS FOUND IN KNOWN BREACHES".to_string() } else { format!("{n} FOUND IN KNOWN BREACHES · CHANGE THEM") }, n > 0); }
+                        Err(e) => self.flash(&e, true),
+                    },
                     Job::MasterChanged(r) => match r {
                         Ok((key, salt)) => {
                             if let Some(s) = self.sess.as_mut() { s.key = key; s.salt = salt; s.iter = c::ITER; }
                             let had = store::read_pin().is_some();
-                            store::clear_pin();
+                            store::clear_pin(); store::clear_hello();
                             self.persist(); self.dlg = None;
                             self.flash(if had { "MASTER PASSWORD CHANGED · SET YOUR PIN AGAIN" } else { "MASTER PASSWORD CHANGED · SAVE A NEW BACKUP" }, false);
                         }
@@ -476,6 +564,55 @@ impl App {
                     Job::Wrong(format!("WRONG PIN · {left} {} LEFT", if left == 1 { "TRY" } else { "TRIES" }))
                 }
             }
+        });
+    }
+
+    fn submit_hello(&mut self) {
+        if self.busy() { return; }
+        let path = self.path();
+        self.start_job("WAITING FOR WINDOWS HELLO", move || {
+            let Some(w) = store::read_hello() else { return Job::PinGone("USE YOUR MASTER PASSWORD".into()) };
+            let blob = match store::read_blob(&path) { Ok(Some(b)) => b, _ => return Job::Wrong("VAULT FILE NOT FOUND".into()) };
+            if blob.kdf.salt != w.vsalt { store::clear_hello(); return Job::PinGone("VAULT CHANGED · USE YOUR MASTER PASSWORD".into()); }
+            let Some(ch) = c::unb64(&w.challenge) else { return Job::Wrong("WINDOWS HELLO DATA IS DAMAGED".into()) };
+            match hello::sign(&ch) {
+                Ok(sig) => match c::hello_unwrap(&w, &sig).and_then(|k| c::open_with_key(&k, &blob).map(|v| (k, v))) {
+                    Some((key, vault)) => Job::Unlocked(Session { key, salt: c::unb64(&blob.kdf.salt).unwrap_or_default(), iter: blob.kdf.iter, vault, loaded_saved: blob.saved.clone() }),
+                    None => { store::clear_hello(); Job::PinGone("WINDOWS HELLO KEY CHANGED · USE YOUR MASTER PASSWORD, THEN TURN IT ON AGAIN".into()) }
+                },
+                Err(e) => Job::Wrong(e),
+            }
+        });
+    }
+    fn enable_hello(&mut self) {
+        let Some(s) = self.sess.as_ref() else { return };
+        let (key, salt) = (s.key.clone(), s.salt.clone());
+        self.start_job("WAITING FOR WINDOWS HELLO", move || {
+            let challenge = c::rand_bytes::<32>();
+            match hello::create_and_sign(&challenge) {
+                Ok(sig) => { store::write_hello(&c::hello_wrap(&key, &salt, &challenge, &sig)); Job::HelloOn(Ok(())) }
+                Err(e) => Job::HelloOn(Err(e)),
+            }
+        });
+    }
+    fn check_breaches(&mut self) {
+        let list: Vec<(String, String)> = self.items().iter().filter_map(|it| it.f.get("password").filter(|p| !p.is_empty()).map(|p| (it.id.clone(), p.clone()))).collect();
+        self.start_job("CHECKING", move || {
+            let base = std::env::var("NXT_HIBP_URL").unwrap_or_else(|_| "https://api.pwnedpasswords.com".into());
+            let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
+            let mut cache: BTreeMap<String, String> = BTreeMap::new();
+            let mut out = BTreeMap::new();
+            for (id, pw) in list {
+                let (pre, suf) = c::pwned_parts(&pw);
+                if !cache.contains_key(&pre) {
+                    let body = agent.get(&format!("{base}/range/{pre}")).header("Add-Padding", "true").header("User-Agent", "NXT-Vault")
+                        .call().map_err(|_| "COULDN'T REACH THE BREACH SERVICE · CHECK YOUR INTERNET".to_string())
+                        .and_then(|mut r| r.body_mut().read_to_string().map_err(|_| "BREACH SERVICE GAVE A BAD ANSWER".to_string()));
+                    match body { Ok(b) => { cache.insert(pre.clone(), b); } Err(e) => return Job::Breach(Err(e)) }
+                }
+                out.insert(id, c::pwned_count(&cache[&pre], &suf));
+            }
+            Job::Breach(Ok(out))
         });
     }
 
@@ -543,6 +680,14 @@ fn setup_style(ctx: &egui::Context) {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_job(ctx);
+        if self.hk_flag.swap(false, Ordering::SeqCst) { self.show_quick(); }
+        match tray::take(&self.tray_sig) {
+            tray::OPEN => self.show_window(),
+            tray::QUICK => self.show_quick(),
+            tray::LOCK => self.lock(""),
+            tray::QUIT => { self.allow_close = true; ctx.send_viewport_cmd(ViewportCommand::Close); }
+            _ => {}
+        }
         if self.sess.is_some() {
             let (al, hide) = { let s = &self.sess.as_ref().unwrap().vault.settings; (s.autolock, s.lock_hidden) };
             if al > 0 && self.last_input.elapsed() > Duration::from_secs(al as u64 * 60) { self.lock("LOCKED AFTER INACTIVITY"); }
@@ -554,6 +699,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if ctx.input(|i| !i.events.is_empty() || i.pointer.delta() != Vec2::ZERO) { self.last_input = Instant::now(); }
+        if ctx.input(|i| i.viewport().close_requested()) && self.in_tray() && !self.allow_close {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.hide_window();
+        }
         if self.sess.is_none() { self.lock_screen(ui); } else { self.main_screen(ui); }
         self.dialogs(&ctx);
         self.draw_toast(&ctx);
@@ -581,6 +730,12 @@ impl App {
             ui.label(caps(if exists { "Locked · AES-256" } else { "Set up your vault · AES-256" }, 11.5, LBL));
             ui.add_space(14.0);
             let busy = self.busy();
+            let hello_ok = exists && store::read_hello().is_some();
+            if hello_ok && !self.use_pw {
+                if ui.add_enabled_ui(!busy, |ui| button(ui, "Unlock with Windows Hello", Some(Ic::Shield), Bk::On, 46.0, true)).inner.clicked() { self.submit_hello(); }
+                ui.add_space(4.0);
+                ui.label(caps(if pin_mode { "or use your PIN" } else { "or use your master password" }, 10.5, INK4));
+            }
             if pin_mode {
                 let before = self.pin.len();
                 let r = ui.add(TextEdit::singleline(&mut self.pin).id(egui::Id::new("pin")).password(true).char_limit(8)
@@ -588,7 +743,7 @@ impl App {
                     .hint_text(RichText::new("PIN").color(INK4).font(FontId::new(18.0, bold())))
                     .desired_width(ui.available_width()).margin(Margin::symmetric(10, 10)).background_color(FIELD).interactive(!busy));
                 self.pin.retain(|ch| ch.is_ascii_digit());
-                if !busy && !r.has_focus() && self.dlg.is_none() { r.request_focus(); }
+                if !busy && !r.has_focus() && self.dlg.is_none() && !hello_ok { r.request_focus(); }
                 if self.pin.len() == pin_len && before != pin_len { submit = true; }
             } else {
                 ui.horizontal(|ui| {
@@ -598,7 +753,7 @@ impl App {
                         .font(FontId::new(17.0, semi())).text_color(INK)
                         .hint_text(RichText::new(if exists { "Master password" } else { "Choose a master password" }).color(INK4).font(FontId::new(16.0, semi())))
                         .desired_width(w).margin(Margin::symmetric(10, 10)).background_color(FIELD).interactive(!busy));
-                    if !busy && self.dlg.is_none() && !ui.memory(|m| m.focused().is_some()) { r.request_focus(); }
+                    if !busy && self.dlg.is_none() && !ui.memory(|m| m.focused().is_some()) && !(hello_ok && !self.use_pw) { r.request_focus(); }
                     if button(ui, "", Some(if self.show_pw { Ic::EyeOff } else { Ic::Eye }), Bk::Plain, 40.0, false).on_hover_text("Show").clicked() { self.show_pw = !self.show_pw; }
                 });
                 if !exists {
@@ -664,6 +819,11 @@ impl App {
             if cmd_s && self.edit.is_some() { self.save_edit(); }
             if cmd_n && self.edit.is_none() { self.new_item(); }
             if cmd_f || (slash && !typing) { self.tab = Tab::Vault; self.detail = false; self.focus_search = true; }
+            if self.quick && self.tab == Tab::Vault && self.edit.is_none() && !self.detail && enter {
+                self.quick_copy();
+                return;
+            }
+            if esc && self.quick && self.edit.is_none() && !self.detail { self.hide_window(); return; }
             if esc {
                 if self.edit.is_some() { self.cancel_edit(); }
                 else if typing { ctx.memory_mut(|m| m.stop_text_input()); }
@@ -702,7 +862,7 @@ impl App {
         });
         if self.sess.is_none() { return; }
         egui::Panel::bottom("tabs").frame(Frame::new().fill(HEAD).stroke(Stroke::new(1.0, LINE))).exact_size(58.0).show(ui, |ui| {
-            let issues = c::health(self.items()).flags.len();
+            let issues = self.all_flags().len();
             let w = ui.available_width() / 4.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -749,6 +909,12 @@ impl App {
                 ui.label(RichText::new("/").color(INK4).font(FontId::new(13.0, bold())));
             });
         });
+        if self.quick {
+            ui.horizontal(|ui| {
+                ui.label(caps("Enter copies the password", 10.5, CYAN_T));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(caps("Esc hides", 10.5, INK4)));
+            });
+        }
         ui.add_space(2.0);
         // chips
         let counts = |k: &str, items: &[Item]| match k { "all" => items.len(), "fav" => items.iter().filter(|i| i.fav).count(), k => items.iter().filter(|i| i.kind == k).count() };
@@ -765,7 +931,8 @@ impl App {
         });
         ui.add_space(2.0);
         let list = self.filtered();
-        let flags = c::health(self.items()).flags;
+        if self.quick && !list.is_empty() && !self.sel.as_ref().map(|id| list.iter().any(|x| &x.id == id)).unwrap_or(false) { self.sel = Some(list[0].id.clone()); }
+        let flags = self.all_flags();
         if list.is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
@@ -801,7 +968,8 @@ impl App {
                     p.text(tile.center(), Align2::CENTER_CENTER, ch, FontId::new(18.0, bold()), CYAN_T);
                 } else { paint_icon(p, Rect::from_center_size(tile.center(), vec2(17.0, 17.0)), type_icon(&it.kind), CYAN_T); }
                 let has_pw = c::pw_field(&it.kind).and_then(|k| it.f.get(k)).map(|v| !v.is_empty()).unwrap_or(false);
-                let right_w = 6.0 + if has_pw { 34.0 } else { 0.0 } + if it.fav { 20.0 } else { 0.0 } + if flags.get(&it.id).map(|f| f.contains(&"weak")).unwrap_or(false) { 20.0 } else { 0.0 };
+                let warn = flags.get(&it.id).map(|f| f.contains(&"weak") || f.contains(&"breached")).unwrap_or(false);
+                let right_w = 6.0 + if has_pw { 34.0 } else { 0.0 } + if it.fav { 20.0 } else { 0.0 } + if warn { 20.0 } else { 0.0 };
                 let tx = tile.max.x + 12.0;
                 let maxw = rect.max.x - right_w - tx;
                 let name = p.layout_job({ let mut j = caps(&it.name, 15.5, INK); j.wrap = egui::text::TextWrapping::truncate_at_width(maxw); j });
@@ -822,7 +990,7 @@ impl App {
                     x -= 34.0;
                 }
                 if it.fav { paint_icon(ui.painter(), Rect::from_center_size(pos2(x - 9.0, rect.center().y), vec2(15.0, 15.0)), Ic::StarFill, GOLD); x -= 20.0; }
-                if flags.get(&it.id).map(|f| f.contains(&"weak")).unwrap_or(false) { paint_icon(ui.painter(), Rect::from_center_size(pos2(x - 9.0, rect.center().y), vec2(15.0, 15.0)), Ic::Alert, BAD); }
+                if warn { paint_icon(ui.painter(), Rect::from_center_size(pos2(x - 9.0, rect.center().y), vec2(15.0, 15.0)), Ic::Alert, BAD); }
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { open = Some(it.id.clone()); }
                 if sel && (ui.input(|i| i.key_pressed(K::ArrowDown) || i.key_pressed(K::ArrowUp))) { ui.scroll_to_rect(rect, None); }
             }
@@ -833,7 +1001,7 @@ impl App {
                 let v = it.f[k].clone();
                 self.copy(&if k == "number" { c::digits(&v) } else { v }, if k == "number" { "CARD NUMBER" } else { "PASSWORD" });
             }
-        } else if let Some(id) = open { self.sel = Some(id); self.detail = true; self.reveal.clear(); }
+        } else if let Some(id) = open { self.sel = Some(id); self.detail = true; self.reveal.clear(); self.hist_open = false; self.hist_reveal.clear(); }
     }
 
     /* --------------------------------------------------------------- detail */
@@ -862,13 +1030,14 @@ impl App {
         });
         if ui.input(|i| i.key_pressed(K::Enter)) && !ui.memory(|m| m.focused().is_some()) && self.dlg.is_none() { self.start_edit(&it); return; }
         ui.add_space(4.0);
-        let flags = c::health(self.items()).flags.get(&it.id).cloned().unwrap_or_default();
+        let flags = self.all_flags().get(&it.id).cloned().unwrap_or_default();
         ScrollArea::vertical().id_salt("detail").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 7.0;
             if !flags.is_empty() {
                 ui.horizontal(|ui| {
                     for f in &flags {
-                        let (t, fill, line, ink) = match *f { "weak" => ("Weak password", BAD_BG, BAD_LINE, BAD_INK), "reused" => ("Reused password", Color32::from_rgb(0x2a, 0x20, 0x12), Color32::from_rgb(0x8c, 0x63, 0x1c), AMBER_T), _ => ("Not changed in a year", RAISED, LINE, INK3) };
+                        let t_breach = format!("In {} breaches", self.breach.as_ref().and_then(|b| b.get(&it.id)).copied().unwrap_or(0));
+                        let (t, fill, line, ink) = match *f { "breached" => (t_breach.as_str(), BAD_BG, BAD_LINE, BAD_INK), "weak" => ("Weak password", BAD_BG, BAD_LINE, BAD_INK), "reused" => ("Reused password", Color32::from_rgb(0x2a, 0x20, 0x12), Color32::from_rgb(0x8c, 0x63, 0x1c), AMBER_T), _ => ("Not changed in a year", RAISED, LINE, INK3) };
                         Frame::new().fill(fill).stroke(Stroke::new(1.0, line)).corner_radius(CornerRadius::same(R)).inner_margin(Margin::symmetric(8, 3)).show(ui, |ui| { ui.label(caps(t, 10.5, ink)); });
                     }
                 });
@@ -930,6 +1099,34 @@ impl App {
                     if k == "password" { ui.add_space(2.0); strength_bar(ui, c::strength(v), None); }
                 });
             }
+            if !it.history.is_empty() {
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 6.0, 22.0), Sense::click());
+                    paint_icon(ui.painter(), Rect::from_center_size(pos2(r.min.x + 7.0, r.center().y), vec2(13.0, 13.0)), if self.hist_open { Ic::ChevDown } else { Ic::Chev }, LBL);
+                    let g = ui.painter().layout_job(caps(&format!("Previous passwords · {}", it.history.len()), 11.5, LBL));
+                    ui.painter().galley(pos2(r.min.x + 20.0, r.center().y - g.size().y / 2.0), g, LBL);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.hist_open = !self.hist_open; }
+                    if self.hist_open {
+                        for (i, h) in it.history.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let shown = self.hist_reveal.contains(&i);
+                                let w = ui.available_width() - 110.0;
+                                ui.allocate_ui_with_layout(vec2(w, 26.0), Layout::left_to_right(Align::Center), |ui| {
+                                    if shown { let mut j = colored_pw(&h.v, 13.5); j.wrap = egui::text::TextWrapping::truncate_at_width(w); ui.label(j); }
+                                    else { ui.label(RichText::new("••••••••").color(INK3).size(16.0).extra_letter_spacing(2.0)); }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    if ibtn(ui, Ic::Copy, "Copy", None).clicked() { act_copy = Some((h.v.clone(), "OLD PASSWORD".into())); }
+                                    if ibtn(ui, if shown { Ic::EyeOff } else { Ic::Eye }, if shown { "Hide" } else { "Show" }, None).clicked() { if shown { self.hist_reveal.remove(&i); } else { self.hist_reveal.insert(i); } }
+                                    ui.label(caps(&c::ago(h.t), 10.0, INK4));
+                                });
+                            });
+                        }
+                    }
+                });
+            }
             if !it.notes.is_empty() {
                 card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -982,7 +1179,14 @@ impl App {
         match &d.id {
             Some(id) => if let Some(x) = s.vault.items.iter_mut().find(|x| &x.id == id) {
                 let changed = pk.map(|k| x.f.get(k) != it.f.get(k)).unwrap_or(false);
-                let mut n = it.clone(); n.updated = now; if changed { n.pw_at = now; }
+                let mut n = it.clone(); n.updated = now;
+                if changed {
+                    n.pw_at = now;
+                    if let Some(old) = x.f.get("password").filter(|o| !o.is_empty() && it.f.get("password") != Some(*o)) {
+                        n.history.insert(0, c::PwOld { v: old.clone(), t: now });
+                        n.history.truncate(10);
+                    }
+                }
                 *x = n;
             },
             None => {
@@ -1085,6 +1289,19 @@ impl App {
         let mut regen = false;
         ScrollArea::vertical().id_salt("gopts").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
+            let presets = self.sess.as_ref().map(|s| s.vault.settings.presets.clone()).unwrap_or_default();
+            let mut apply: Option<c::GenOpts> = None; let mut remove: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                for p in &presets {
+                    let r = chip(ui, &p.name, p.opts == self.gopts).on_hover_text("Right-click to delete");
+                    if r.clicked() { apply = Some(p.opts.clone()); }
+                    r.context_menu(|ui| { if ui.button("Delete preset").clicked() { remove = Some(p.name.clone()); ui.close(); } });
+                }
+                if chip(ui, "+ Save preset", false).on_hover_text("Save these settings, e.g. Bank: 16, no symbols").clicked() { self.dlg = Some(Dlg::SavePreset { name: String::new() }); }
+            });
+            if let Some(o) = apply { self.gopts = o; regen = true; }
+            if let Some(n) = remove { if let Some(s) = self.sess.as_mut() { s.vault.settings.presets.retain(|p| p.name != n); } self.persist(); }
             if let Some(i) = seg(ui, &["Password", "Passphrase"], Some(self.gopts.phrase as usize), true) { if (i == 1) != self.gopts.phrase { self.gopts.phrase = i == 1; regen = true; } }
             ui.horizontal(|ui| {
                 lbl(ui, "How many");
@@ -1197,6 +1414,9 @@ impl App {
     /* --------------------------------------------------------------- health */
     fn health_view(&mut self, ui: &mut Ui) {
         let h = c::health(self.items());
+        let flags = self.all_flags();
+        let breached = self.breach.as_ref().map(|b| b.values().filter(|n| **n > 0).count());
+        let mut do_check = false;
         let col = if h.score >= 90 { GOOD } else if h.score >= 60 { AMBER } else { BAD };
         let mut goto = None;
         ScrollArea::vertical().id_salt("health").auto_shrink([false, false]).show(ui, |ui| {
@@ -1214,6 +1434,17 @@ impl App {
                     });
                 });
             });
+            group_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                Frame::new().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    lbl(ui, "Breach check · optional, uses the internet");
+                    ui.add(egui::Label::new(RichText::new(match breached { None => "Looks for your passwords in known data breaches. Only the first 5 characters of each password's SHA-1 fingerprint are sent, never the password.".to_string(), Some(0) => "None of your passwords appear in known breaches.".into(), Some(n) => format!("{n} of your passwords appear in known breaches. Change those first.") }).color(if breached.unwrap_or(0) > 0 { BAD_INK } else { INK3 }).size(13.5)).wrap());
+                    let busy = self.busy();
+                    let label = if busy { "Checking…" } else if breached.is_some() { "Check again" } else { "Check now" };
+                    if ui.add_enabled_ui(!busy, |ui| button(ui, label, Some(Ic::Shield), Bk::Plain, 32.0, false)).inner.clicked() { do_check = true; }
+                });
+            });
             ui.columns(3, |cols| {
                 for (i, (l, n, cc)) in [("Weak", h.weak, BAD), ("Reused", h.reused, AMBER), ("Over 1 year", h.old, INK)].into_iter().enumerate() {
                     group_frame().inner_margin(Margin::symmetric(10, 8)).show(&mut cols[i], |ui| {
@@ -1225,11 +1456,11 @@ impl App {
             });
             group_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                Frame::new().inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 6 }).show(ui, |ui| lbl(ui, &if h.flags.is_empty() { "To fix".to_string() } else { format!("To fix · {}", h.flags.len()) }));
-                if h.flags.is_empty() {
+                Frame::new().inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 6 }).show(ui, |ui| lbl(ui, &if flags.is_empty() { "To fix".to_string() } else { format!("To fix · {}", flags.len()) }));
+                if flags.is_empty() {
                     Frame::new().inner_margin(Margin::symmetric(12, 14)).show(ui, |ui| { ui.label(RichText::new(if h.total > 0 { "No weak, reused or old passwords." } else { "No passwords saved yet." }).color(INK3)); });
                 }
-                for it in self.items().iter().filter(|i| h.flags.contains_key(&i.id)) {
+                for it in self.items().iter().filter(|i| flags.contains_key(&i.id)) {
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
                     if resp.hovered() { ui.painter().rect_filled(r, CornerRadius::ZERO, RAISED); }
                     ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, LINE2));
@@ -1237,8 +1468,8 @@ impl App {
                     let g = ui.painter().layout_job(j);
                     ui.painter().galley(pos2(r.min.x + 12.0, r.center().y - g.size().y / 2.0), g, INK);
                     let mut x = r.max.x - 10.0;
-                    for f in h.flags[&it.id].iter().rev() {
-                        let (t, fill, line, ink) = match *f { "weak" => ("Weak", BAD_BG, BAD_LINE, BAD_INK), "reused" => ("Reused", Color32::from_rgb(0x2a, 0x20, 0x12), Color32::from_rgb(0x8c, 0x63, 0x1c), AMBER_T), _ => ("Old", RAISED, LINE, INK3) };
+                    for f in flags[&it.id].iter().rev() {
+                        let (t, fill, line, ink) = match *f { "breached" => ("Breached", BAD_BG, BAD_LINE, BAD_INK), "weak" => ("Weak", BAD_BG, BAD_LINE, BAD_INK), "reused" => ("Reused", Color32::from_rgb(0x2a, 0x20, 0x12), Color32::from_rgb(0x8c, 0x63, 0x1c), AMBER_T), _ => ("Old", RAISED, LINE, INK3) };
                         let g = ui.painter().layout_job(caps(t, 10.0, ink));
                         let tr = Rect::from_min_size(pos2(x - g.size().x - 14.0, r.center().y - 10.0), vec2(g.size().x + 14.0, 20.0));
                         ui.painter().rect_filled(tr, CornerRadius::same(3), fill);
@@ -1251,6 +1482,7 @@ impl App {
             });
         });
         if let Some(id) = goto { self.cat = "all".into(); self.q.clear(); self.sel = Some(id); self.detail = true; self.tab = Tab::Vault; }
+        if do_check { self.check_breaches(); }
     }
 
     /* ------------------------------------------------------------- settings */
@@ -1296,6 +1528,14 @@ impl App {
                         if button(ui, "Change", None, Bk::Plain, 30.0, false).clicked() { self.dlg = Some(Dlg::SetPin { master: String::new(), pin: String::new(), pin2: String::new(), err: String::new() }); }
                     } else if button(ui, "Set up", Some(Ic::Lock), Bk::Plain, 30.0, false).clicked() { self.dlg = Some(Dlg::SetPin { master: String::new(), pin: String::new(), pin2: String::new(), err: String::new() }); }
                 });
+                if cfg!(windows) {
+                    let on = store::read_hello().is_some();
+                    row(ui, "Windows Hello", if on { "On · face, fingerprint or Windows PIN" } else { "Unlock with your face, fingerprint or Windows PIN" }, &mut |ui| {
+                        if on {
+                            if button(ui, "Turn off", None, Bk::Bad, 30.0, false).clicked() { store::clear_hello(); hello::delete(); self.flash("WINDOWS HELLO TURNED OFF", false); }
+                        } else if ui.add_enabled_ui(!self.busy(), |ui| button(ui, "Turn on", Some(Ic::Shield), Bk::Plain, 30.0, false)).inner.clicked() { self.enable_hello(); }
+                    });
+                }
                 row(ui, "Master password", "Re-encrypts with a new key", &mut |ui| {
                     if button(ui, "Change", Some(Ic::Key), Bk::Plain, 30.0, false).clicked() { self.dlg = Some(Dlg::Master { cur: String::new(), new: String::new(), new2: String::new(), err: String::new() }); }
                 });
@@ -1303,6 +1543,16 @@ impl App {
                     if let Some(s) = self.sess.as_mut() { match k { 0 => s.vault.settings.autolock = v, 1 => s.vault.settings.lock_hidden = v == 1, _ => s.vault.settings.clip = v } }
                     self.persist();
                 }
+            });
+
+            group_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                head(ui, "Quick search");
+                let mut toggle = None;
+                row(ui, "Ctrl+Shift+Space", if cfg!(windows) { "Search from anywhere · closing keeps it in the tray" } else { "Search from anywhere · Enter copies" }, &mut |ui| {
+                    if let Some(i) = seg(ui, &["On", "Off"], Some(if self.cfg.quick { 0 } else { 1 }), false) { toggle = Some(i == 0); }
+                });
+                if let Some(v) = toggle { self.cfg.quick = v; store::save_config(&self.cfg); self.setup_background(); if v && self.hotkey.is_none() { self.flash("ANOTHER APP IS USING CTRL+SHIFT+SPACE", true); } }
             });
 
             group_frame().show(ui, |ui| {
@@ -1315,6 +1565,20 @@ impl App {
                 row(ui, "Backup", "Encrypted copy, opens with your master password", &mut |ui| {
                     if button(ui, "Save", Some(Ic::Down), Bk::Go, 30.0, false).clicked() { self.export_backup(); }
                 });
+                let bdir = self.cfg.backup_dir.clone();
+                let mut bchange: Option<Option<PathBuf>> = None;
+                row(ui, "Automatic backups", &match &bdir { Some(d) => format!("Last 10 kept · {}", d.display()), None => "Off · hourly copies to a folder you pick".into() }, &mut |ui| {
+                    if bdir.is_some() {
+                        if button(ui, "Off", None, Bk::Plain, 30.0, false).clicked() { bchange = Some(None); }
+                        if button(ui, "", Some(Ic::Folder), Bk::Plain, 30.0, false).on_hover_text("Show in Explorer").clicked() { store::open_folder(bdir.as_ref().unwrap()); }
+                    } else if button(ui, "Choose folder", Some(Ic::Folder), Bk::Plain, 30.0, false).clicked() {
+                        if let Some(d) = rfd::FileDialog::new().pick_folder() { bchange = Some(Some(d)); }
+                    }
+                });
+                if let Some(v) = bchange {
+                    self.cfg.backup_dir = v; store::save_config(&self.cfg);
+                    if self.cfg.backup_dir.is_some() { if let Ok(Some(b)) = store::read_blob(&path) { self.auto_backup(&b); } self.flash("AUTOMATIC BACKUPS ON", false); } else { self.flash("AUTOMATIC BACKUPS OFF", false); }
+                }
                 row(ui, "Restore", "Replace this vault with a backup", &mut |ui| {
                     if button(ui, "Restore", Some(Ic::Up), Bk::Plain, 30.0, false).clicked() {
                         if let Some(p) = rfd::FileDialog::new().add_filter("NXT Vault backup", &["json", "nxtvault"]).pick_file() {
@@ -1467,6 +1731,14 @@ impl App {
                     let n = found.iter().filter(|p| !skip.contains(&format!("{}\u{1}{}", p.name, p.pass))).count();
                     (String::new(), if n > 0 { format!("Import {n}") } else { "Import".into() }, false)
                 }
+                Dlg::SavePreset { name } => {
+                    ui.label(caps("Save generator preset", 19.0, INK));
+                    ui.label(RichText::new("Saves the current length, character choices and mode under a name, e.g. Bank, Steam or Wi-Fi.").color(INK3).size(14.5));
+                    lbl(ui, "Name"); let r = input(ui, name, "e.g. Bank", false, false, "preset");
+                    if !r.has_focus() && name.is_empty() { r.request_focus(); }
+                    if enter { submit = true; }
+                    (String::new(), "Save".into(), false)
+                }
                 Dlg::Wipe { typed, err } => {
                     ui.label(caps("Delete the vault?", 19.0, INK));
                     ui.label(RichText::new("The vault file and this PC's PIN are erased. Backups you saved are not touched.").color(INK3).size(15.0));
@@ -1533,6 +1805,14 @@ impl App {
                 self.persist(); self.tab = Tab::Vault; self.detail = false; self.cat = "all".into();
                 self.flash(&format!("IMPORTED {n} · NOW DELETE THE NOTEPAD FILE"), false);
             }
+            Some(Dlg::SavePreset { name }) => {
+                let n: String = name.trim().chars().take(24).collect();
+                if n.is_empty() { return; }
+                let opts = self.gopts.clone();
+                self.dlg = None;
+                if let Some(s) = self.sess.as_mut() { s.vault.settings.presets.retain(|p| p.name != n); s.vault.settings.presets.push(c::Preset { name: n, opts }); }
+                self.persist(); self.flash("PRESET SAVED", false);
+            }
             Some(Dlg::Wipe { typed, err }) => {
                 if typed.trim().to_uppercase() != "DELETE" { *err = "TYPE DELETE TO CONFIRM".into(); return; }
                 self.dlg = None;
@@ -1557,7 +1837,7 @@ impl App {
             Act::Restore(p) => {
                 match store::read_blob(&p) {
                     Ok(Some(b)) if b.valid() => match store::write_blob(&self.path(), &b) {
-                        Ok(()) => { store::clear_pin(); self.lock("BACKUP RESTORED · UNLOCK WITH ITS PASSWORD"); }
+                        Ok(()) => { store::clear_pin(); store::clear_hello(); self.lock("BACKUP RESTORED · UNLOCK WITH ITS PASSWORD"); }
                         Err(e) => self.flash(&e, true),
                     },
                     _ => self.flash("THAT FILE IS NOT AN NXT VAULT BACKUP", true),
@@ -1566,7 +1846,7 @@ impl App {
             Act::Wipe => {
                 let p = self.path();
                 let _ = std::fs::remove_file(&p);
-                store::clear_pin();
+                store::clear_pin(); store::clear_hello(); hello::delete();
                 self.lock("VAULT DELETED");
             }
             Act::TurnOffPin => { store::clear_pin(); self.flash("PIN TURNED OFF", false); }
