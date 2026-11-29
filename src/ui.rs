@@ -208,6 +208,45 @@ fn ibtn(ui: &mut Ui, icon: Ic, tip: &str, col: Option<Color32>) -> Response {
     paint_icon(ui.painter(), Rect::from_center_size(rect.center(), vec2(18.0, 18.0)), icon, c);
     resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Wb { Min, Max, Restore, Close }
+/// Minimise / maximise / close, drawn in the app's style (the window has no Windows frame).
+fn wbtn(ui: &mut Ui, kind: Wb) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+    let hov = resp.hovered();
+    let close = kind == Wb::Close;
+    if hov {
+        ui.painter().rect_filled(rect, CornerRadius::same(R), if close { BAD_BG } else { RAISED });
+        ui.painter().rect_stroke(rect, CornerRadius::same(R), Stroke::new(1.0, if close { BAD_LINE } else { LINE }), StrokeKind::Inside);
+    }
+    let col = if hov { if close { BAD_INK } else { INK } } else { LBL };
+    let st = Stroke::new(1.5, col);
+    let c = rect.center();
+    let p = ui.painter();
+    match kind {
+        Wb::Min => { p.line_segment([pos2(c.x - 5.5, c.y), pos2(c.x + 5.5, c.y)], st); }
+        Wb::Max => { p.rect_stroke(Rect::from_center_size(c, vec2(10.0, 10.0)), CornerRadius::same(2), st, StrokeKind::Middle); }
+        Wb::Restore => {
+            p.rect_stroke(Rect::from_center_size(c + vec2(-1.5, 1.5), vec2(8.0, 8.0)), CornerRadius::same(2), st, StrokeKind::Middle);
+            p.line_segment([pos2(c.x - 2.5, c.y - 5.0), pos2(c.x + 5.0, c.y - 5.0)], st);
+            p.line_segment([pos2(c.x + 5.0, c.y - 5.0), pos2(c.x + 5.0, c.y + 2.5)], st);
+        }
+        Wb::Close => {
+            p.line_segment([c + vec2(-5.0, -5.0), c + vec2(5.0, 5.0)], st);
+            p.line_segment([c + vec2(5.0, -5.0), c + vec2(-5.0, 5.0)], st);
+        }
+    }
+    let tip = match kind { Wb::Min => "Minimise", Wb::Max => "Maximise", Wb::Restore => "Restore", Wb::Close => "Close" };
+    resp.on_hover_text(tip)
+}
+/// The lock dot: cyan when unlocked, grey when locked.
+fn lock_dot(ui: &mut Ui, on: bool) {
+    let (r, _) = ui.allocate_exact_size(vec2(6.0, 12.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 3.0, if on { CYAN } else { INK4 });
+}
+/// Width taken by `window_buttons` (3 x 30 + spacing, + the hairline when asked).
+const WB_W: f32 = 3.0 * 30.0 + 2.0 * 2.0;
+
 fn chip(ui: &mut Ui, text: &str, on: bool) -> Response {
     let g = ui.painter().layout_job(caps(text, 11.5, Color32::PLACEHOLDER));
     let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 20.0, 28.0), Sense::click());
@@ -333,6 +372,7 @@ pub struct App {
     breach: Option<BTreeMap<String, u64>>,
     hist_open: bool,
     hist_reveal: HashSet<usize>,
+    styled: bool,
 }
 
 impl App {
@@ -345,9 +385,10 @@ impl App {
             gopts: GenOpts::default(), gen_out: String::new(), gen_hist: vec![], gen_count: 1, gen_batch: vec![], dlg: None, toast: None,
             last_input: Instant::now(), clip_token: Arc::new(AtomicU64::new(0)), focus_search: false, blocked: None,
             hotkey: None, hk_flag: Arc::new(AtomicBool::new(false)), tray: None, tray_sig: Arc::new(AtomicU8::new(0)), quick: false, allow_close: false,
-            ctx: cc.egui_ctx.clone(), breach: None, hist_open: false, hist_reveal: HashSet::new(),
+            ctx: cc.egui_ctx.clone(), breach: None, hist_open: false, hist_reveal: HashSet::new(), styled: false,
         };
         a.gen_out = c::generate(&a.gopts, &a.words);
+        crate::winstyle::set_ctx(&a.ctx);
         a.setup_background();
         a
     }
@@ -367,7 +408,7 @@ impl App {
                 if m.register(HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space)).is_ok() {
                     let (flag, ctx) = (self.hk_flag.clone(), self.ctx.clone());
                     GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-                        if e.state == HotKeyState::Pressed { flag.store(true, Ordering::SeqCst); ctx.request_repaint(); }
+                        if e.state == HotKeyState::Pressed { flag.store(true, Ordering::SeqCst); crate::winstyle::force_show(); ctx.request_repaint(); }
                     }));
                     self.hotkey = Some(m);
                 }
@@ -399,6 +440,42 @@ impl App {
         self.copy(&if k == "number" { c::digits(&v) } else { v }, &format!("{} · {}", if k == "number" { "CARD NUMBER" } else { "PASSWORD" }, it.name));
         self.hide_window();
     }
+    /* ------------------------------------------------- borderless window */
+    /// Makes `rect` move the window: drag to move, double-click to maximise or restore.
+    /// Call before the widgets on top of it, so they still get their clicks.
+    fn title_drag(&self, ui: &mut Ui, rect: Rect) {
+        let r = ui.interact(rect, egui::Id::new("title-drag"), Sense::click_and_drag());
+        if r.drag_started_by(egui::PointerButton::Primary) { self.ctx.send_viewport_cmd(ViewportCommand::StartDrag); }
+        if r.double_clicked() { let m = self.ctx.input(|i| i.viewport().maximized.unwrap_or(false)); self.ctx.send_viewport_cmd(ViewportCommand::Maximized(!m)); }
+    }
+    /// Minimise, maximise / restore and close, for a right-to-left layout.
+    fn window_buttons(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let maxed = self.ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if wbtn(ui, Wb::Close).clicked() { self.ctx.send_viewport_cmd(ViewportCommand::Close); }
+        if wbtn(ui, if maxed { Wb::Restore } else { Wb::Max }).clicked() { self.ctx.send_viewport_cmd(ViewportCommand::Maximized(!maxed)); }
+        if wbtn(ui, Wb::Min).clicked() { self.ctx.send_viewport_cmd(ViewportCommand::Minimized(true)); }
+    }
+    /// Without a Windows frame the edges don't resize on their own: do it here.
+    fn edge_resize(&self, ctx: &egui::Context) {
+        use egui::viewport::ResizeDirection as D;
+        if ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) { return; }
+        let Some(p) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+        let r = ctx.content_rect();
+        let (e, k) = (5.0, 12.0); // edge grip, corner grip
+        let (l, rt, t, b) = (p.x - r.left() < e, r.right() - p.x < e, p.y - r.top() < e, r.bottom() - p.y < e);
+        let (lc, rc, tc, bc) = (p.x - r.left() < k, r.right() - p.x < k, p.y - r.top() < k, r.bottom() - p.y < k);
+        let dir = if (t && lc) || (l && tc) { Some(D::NorthWest) } else if (t && rc) || (rt && tc) { Some(D::NorthEast) }
+            else if (b && lc) || (l && bc) { Some(D::SouthWest) } else if (b && rc) || (rt && bc) { Some(D::SouthEast) }
+            else if t { Some(D::North) } else if b { Some(D::South) } else if l { Some(D::West) } else if rt { Some(D::East) } else { None };
+        let Some(dir) = dir else { return };
+        ctx.set_cursor_icon(match dir {
+            D::North | D::South => egui::CursorIcon::ResizeVertical, D::East | D::West => egui::CursorIcon::ResizeHorizontal,
+            D::NorthWest | D::SouthEast => egui::CursorIcon::ResizeNwSe, D::NorthEast | D::SouthWest => egui::CursorIcon::ResizeNeSw,
+        });
+        if ctx.input(|i| i.pointer.primary_pressed()) { ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir)); }
+    }
+
     /// Weak / reused / old from the health check, plus breached from the last breach check.
     fn all_flags(&self) -> BTreeMap<String, Vec<&'static str>> {
         let mut f = c::health(self.items()).flags;
@@ -678,9 +755,11 @@ fn setup_style(ctx: &egui::Context) {
 
 /* ===================================================================== app */
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if !self.styled { crate::winstyle::apply(frame); self.styled = true; }
         self.poll_job(ctx);
         if self.hk_flag.swap(false, Ordering::SeqCst) { self.show_quick(); }
+        if crate::winstyle::SHOW.swap(false, Ordering::SeqCst) { self.show_window(); }
         match tray::take(&self.tray_sig) {
             tray::OPEN => self.show_window(),
             tray::QUICK => self.show_quick(),
@@ -704,6 +783,7 @@ impl eframe::App for App {
             self.hide_window();
         }
         if self.sess.is_none() { self.lock_screen(ui); } else { self.main_screen(ui); }
+        self.edge_resize(&ctx);
         self.dialogs(&ctx);
         self.draw_toast(&ctx);
     }
@@ -717,6 +797,17 @@ impl App {
         let pin_len = store::read_pin().map(|w| w.len).unwrap_or(6);
         let mut submit = false;
         let typed_before = (self.pw.len(), self.pw2.len(), self.pin.len());
+        egui::Panel::top("lockbar").show_separator_line(false).frame(Frame::new().fill(BG).inner_margin(Margin { left: 14, right: 6, top: 6, bottom: 0 })).show(ui, |ui| {
+            let full = ui.max_rect().expand2(vec2(14.0, 6.0));
+            self.title_drag(ui, full);
+            ui.horizontal(|ui| {
+                ui.set_height(30.0);
+                ui.spacing_mut().item_spacing.x = 7.0;
+                lock_dot(ui, false);
+                ui.label(caps(if exists { "Locked" } else { "New vault" }, 10.5, INK4));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.window_buttons(ui));
+            });
+        });
         egui::CentralPanel::no_frame().frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(28, 24))).show(ui, |ui| {
             let h = ui.available_height();
             ui.add_space((h * 0.5 - 230.0).max(10.0));
@@ -841,20 +932,32 @@ impl App {
             }
         }
 
-        egui::Panel::top("bar").frame(Frame::new().fill(HEAD).inner_margin(Margin { left: 14, right: 10, top: 10, bottom: 10 }).stroke(Stroke::new(1.0, LINE2))).show(ui, |ui| {
+        egui::Panel::top("bar").frame(Frame::new().fill(HEAD).inner_margin(Margin { left: 14, right: 6, top: 10, bottom: 10 }).stroke(Stroke::new(1.0, LINE2))).show(ui, |ui| {
+            let full = ui.max_rect().expand2(vec2(10.0, 10.0));
+            self.title_drag(ui, full);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
                 ui.painter().rect_filled(r, CornerRadius::same(R), SEL_BG);
                 ui.painter().rect_stroke(r, CornerRadius::same(R), Stroke::new(1.0, SEL_LINE), StrokeKind::Inside);
                 paint_icon(ui.painter(), Rect::from_center_size(r.center(), vec2(18.0, 18.0)), Ic::Shield, CYAN_T);
-                ui.vertical(|ui| {
+                // title + status; leaves room for + / lock / hairline / window buttons
+                let text_w = (ui.available_width() - (2.0 * 32.0 + 3.0 * 4.0 + 13.0 + WB_W)).max(60.0);
+                ui.allocate_ui_with_layout(vec2(text_w, 38.0), Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(caps("NXT Vault", 19.0, INK));
-                    let n = self.items().len();
-                    let folder = self.path().parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    ui.label(caps(&format!("{n} {} · {folder}", if n == 1 { "item" } else { "items" }), 10.5, LBL));
+                    ui.add(egui::Label::new(caps("NXT Vault", 19.0, INK)).truncate());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        lock_dot(ui, true);
+                        ui.label(caps("Unlocked", 10.5, CYAN_T));
+                    });
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.window_buttons(ui);
+                    ui.add_space(4.0);
+                    let (r, _) = ui.allocate_exact_size(vec2(1.0, 20.0), Sense::hover());
+                    ui.painter().rect_filled(r, 0.0, LINE);
+                    ui.add_space(4.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if ibtn(ui, Ic::Lock, "Lock (Ctrl+L)", None).clicked() { self.lock(""); }
                     if ibtn(ui, Ic::Plus, "New item (Ctrl+N)", None).clicked() { self.new_item(); }
                 });

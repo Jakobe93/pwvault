@@ -8,6 +8,7 @@ One `.exe`, no installer, no account. Nothing goes online except the optional br
   anywhere (e.g. a shared folder on another PC); two copies saving to the same file are merged.
 - **PIN unlock:** per PC, stored in `%APPDATA%\NXT Vault\pin.json`; removed after 5 wrong tries.
 - **Windows Hello unlock:** per PC; a Hello key signs a stored challenge, and the signature unwraps the vault key.
+- **One window, one copy:** no Windows title bar (the header is the title bar); launching again focuses the open copy.
 - **Quick search:** `Ctrl+Shift+Space` from anywhere, type, `Enter` copies the password. Lives in the tray.
 - **Password history:** the last 10 passwords of each item.
 - **Automatic backups:** encrypted copies to a folder you pick, at most hourly, last 10 kept.

@@ -30,10 +30,14 @@ pub fn create(ctx: eframe::egui::Context, signal: Arc<AtomicU8>) -> Option<Tray>
     let ids = [(open.id().clone(), OPEN), (quick.id().clone(), QUICK), (lock.id().clone(), LOCK), (quit.id().clone(), QUIT)];
     let (s1, c1) = (signal.clone(), ctx.clone());
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
-        if let Some((_, v)) = ids.iter().find(|(id, _)| *id == e.id) { s1.store(*v, Ordering::SeqCst); c1.request_repaint(); }
+        if let Some((_, v)) = ids.iter().find(|(id, _)| *id == e.id) {
+            s1.store(*v, Ordering::SeqCst);
+            if *v == OPEN || *v == QUICK { crate::winstyle::force_show(); }
+            c1.request_repaint();
+        }
     })));
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-        if let TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } = e { signal.store(OPEN, Ordering::SeqCst); ctx.request_repaint(); }
+        if let TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } = e { signal.store(OPEN, Ordering::SeqCst); crate::winstyle::force_show(); ctx.request_repaint(); }
     }));
     let t = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("NXT Vault").with_icon(icon).build().ok()?;
     Some(Tray { _icon: t })
