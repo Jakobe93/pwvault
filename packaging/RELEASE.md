@@ -4,6 +4,11 @@ The first time you run it, Windows SmartScreen may warn you because the app isn'
 
 Your vault stays in `Documents\NXT Vault\`. Replacing the .exe with a newer one keeps your vault and settings.
 
+New in 0.3.2:
+- **Opening another vault file keeps your PIN and Windows Hello.** They stay with the vault they were set up for, and switching back brings them back.
+- Automatic backups of a different vault file get their own names, so they can't push out your vault's last 10.
+- The Notes card now lines up with the cards above it.
+
 New in 0.3.1:
 - **NXT title bar:** the Windows title strip is gone. Drag the NXT VAULT header to move the window, and double-click it to maximise. A lock dot shows whether the vault is locked. Window buttons match the app.
 - **One copy at a time:** opening NXT Vault while it's already running (even in the tray) brings that copy forward instead of starting a second one.

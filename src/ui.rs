@@ -373,6 +373,8 @@ pub struct App {
     hist_open: bool,
     hist_reveal: HashSet<usize>,
     styled: bool,
+    /// (vault file, its salt) for the lock screen, so it reads the file once, not every frame
+    salt_cache: Option<(PathBuf, String)>,
 }
 
 impl App {
@@ -385,7 +387,7 @@ impl App {
             gopts: GenOpts::default(), gen_out: String::new(), gen_hist: vec![], gen_count: 1, gen_batch: vec![], dlg: None, toast: None,
             last_input: Instant::now(), clip_token: Arc::new(AtomicU64::new(0)), focus_search: false, blocked: None,
             hotkey: None, hk_flag: Arc::new(AtomicBool::new(false)), tray: None, tray_sig: Arc::new(AtomicU8::new(0)), quick: false, allow_close: false,
-            ctx: cc.egui_ctx.clone(), breach: None, hist_open: false, hist_reveal: HashSet::new(), styled: false,
+            ctx: cc.egui_ctx.clone(), breach: None, hist_open: false, hist_reveal: HashSet::new(), styled: false, salt_cache: None,
         };
         a.gen_out = c::generate(&a.gopts, &a.words);
         crate::winstyle::set_ctx(&a.ctx);
@@ -476,6 +478,21 @@ impl App {
         if ctx.input(|i| i.pointer.primary_pressed()) { ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir)); }
     }
 
+    /* ----------------------------------------- PIN / Hello belong to one vault */
+    /// Salt of the vault in use: the open session's, or the file's while locked.
+    fn cur_salt(&mut self) -> Option<String> {
+        if let Some(s) = &self.sess { return Some(c::b64(&s.salt)); }
+        let p = self.path();
+        if self.salt_cache.as_ref().map(|(cp, _)| cp != &p).unwrap_or(true) {
+            self.salt_cache = store::read_blob(&p).ok().flatten().map(|b| (p, b.kdf.salt));
+        }
+        self.salt_cache.as_ref().map(|(_, s)| s.clone())
+    }
+    /// This PC's PIN, if it was set up for the vault in use. Opening another vault file leaves it
+    /// alone, so switching back brings the PIN back.
+    fn pin_here(&mut self) -> Option<c::PinWrap> { let s = self.cur_salt()?; store::read_pin().filter(|w| w.vsalt == s) }
+    fn hello_here(&mut self) -> bool { let Some(s) = self.cur_salt() else { return false }; store::read_hello().map(|w| w.vsalt == s).unwrap_or(false) }
+
     /// Weak / reused / old from the health check, plus breached from the last breach check.
     fn all_flags(&self) -> BTreeMap<String, Vec<&'static str>> {
         let mut f = c::health(self.items()).flags;
@@ -487,7 +504,7 @@ impl App {
         self.sess = None; self.edit = None; self.dlg = None; self.detail = false; self.sel = None; self.reveal.clear();
         self.gen_hist.clear(); self.gen_batch.clear(); self.pw.clear(); self.pw2.clear(); self.pin.clear(); self.use_pw = false; self.blocked = None;
         self.note = note.into(); self.note_err = false; self.tab = Tab::Vault; self.q.clear();
-        self.breach = None; self.hist_open = false; self.hist_reveal.clear();
+        self.breach = None; self.hist_open = false; self.hist_reveal.clear(); self.salt_cache = None;
     }
 
     /* ---------------------------------------------------------- persistence */
@@ -516,7 +533,7 @@ impl App {
     }
     fn auto_backup(&mut self, blob: &c::Blob) {
         if let Some(dir) = self.cfg.backup_dir.clone() {
-            if let Err(e) = store::auto_backup(&dir, blob, 10) { self.toast = Some((e, true, Instant::now())); }
+            if let Err(e) = store::auto_backup(&dir, &self.path(), blob, 10) { self.toast = Some((e, true, Instant::now())); }
         }
     }
 
@@ -793,8 +810,10 @@ impl eframe::App for App {
 impl App {
     fn lock_screen(&mut self, ui: &mut Ui) {
         let exists = self.vault_exists();
-        let pin_mode = exists && store::read_pin().is_some() && !self.use_pw;
-        let pin_len = store::read_pin().map(|w| w.len).unwrap_or(6);
+        let pin_here = if exists { self.pin_here() } else { None };
+        let pin_mode = pin_here.is_some() && !self.use_pw;
+        let pin_len = pin_here.as_ref().map(|w| w.len).unwrap_or(6);
+        let hello_ok = exists && self.hello_here();
         let mut submit = false;
         let typed_before = (self.pw.len(), self.pw2.len(), self.pin.len());
         egui::Panel::top("lockbar").show_separator_line(false).frame(Frame::new().fill(BG).inner_margin(Margin { left: 14, right: 6, top: 6, bottom: 0 })).show(ui, |ui| {
@@ -821,7 +840,6 @@ impl App {
             ui.label(caps(if exists { "Locked · AES-256" } else { "Set up your vault · AES-256" }, 11.5, LBL));
             ui.add_space(14.0);
             let busy = self.busy();
-            let hello_ok = exists && store::read_hello().is_some();
             if hello_ok && !self.use_pw {
                 if ui.add_enabled_ui(!busy, |ui| button(ui, "Unlock with Windows Hello", Some(Ic::Shield), Bk::On, 46.0, true)).inner.clicked() { self.submit_hello(); }
                 ui.add_space(4.0);
@@ -875,13 +893,13 @@ impl App {
             ui.vertical_centered(|ui| {
                 if pin_mode {
                     if button(ui, "Use master password", Some(Ic::Key), Bk::Ghost, 30.0, false).clicked() { self.use_pw = true; self.note.clear(); }
-                } else if exists && store::read_pin().is_some() {
+                } else if pin_here.is_some() {
                     if button(ui, "Use PIN", Some(Ic::Lock), Bk::Ghost, 30.0, false).clicked() { self.use_pw = false; self.note.clear(); }
                 }
                 if button(ui, "Open a vault file…", Some(Ic::Folder), Bk::Ghost, 30.0, false).clicked() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("NXT Vault", &["nxtvault", "json"]).pick_file() {
                         match store::read_blob(&p) {
-                            Ok(Some(b)) if b.valid() => { self.cfg.vault_path = Some(p); store::save_config(&self.cfg); store::clear_pin(); self.use_pw = true; self.note = "VAULT FILE OPENED · UNLOCK WITH ITS PASSWORD".into(); self.note_err = false; }
+                            Ok(Some(b)) if b.valid() => { self.cfg.vault_path = Some(p); store::save_config(&self.cfg); self.salt_cache = None; self.use_pw = true; self.note = "VAULT FILE OPENED · UNLOCK WITH ITS PASSWORD".into(); self.note_err = false; }
                             _ => { self.note = "THAT FILE IS NOT AN NXT VAULT".into(); self.note_err = true; }
                         }
                     }
@@ -1235,7 +1253,7 @@ impl App {
                     ui.set_width(ui.available_width());
                     lbl(ui, "Notes");
                     ui.horizontal_top(|ui| {
-                        let w = ui.available_width() - 36.0;
+                        let w = ui.available_width() - 32.0 - ui.spacing().item_spacing.x;
                         ui.allocate_ui_with_layout(vec2(w, 20.0), Layout::top_down(Align::Min), |ui| { ui.set_width(w); ui.add(egui::Label::new(RichText::new(&it.notes).color(INK2).size(16.0)).wrap()); });
                         if ibtn(ui, Ic::Copy, "Copy", None).clicked() { act_copy = Some((it.notes.clone(), "NOTES".into())); }
                     });
@@ -1590,7 +1608,8 @@ impl App {
 
     /* ------------------------------------------------------------- settings */
     fn settings_view(&mut self, ui: &mut Ui) {
-        let pin = store::read_pin();
+        let pin = self.pin_here();
+        let hello_on = self.hello_here();
         let path = self.path();
         ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -1632,7 +1651,7 @@ impl App {
                     } else if button(ui, "Set up", Some(Ic::Lock), Bk::Plain, 30.0, false).clicked() { self.dlg = Some(Dlg::SetPin { master: String::new(), pin: String::new(), pin2: String::new(), err: String::new() }); }
                 });
                 if cfg!(windows) {
-                    let on = store::read_hello().is_some();
+                    let on = hello_on;
                     row(ui, "Windows Hello", if on { "On · face, fingerprint or Windows PIN" } else { "Unlock with your face, fingerprint or Windows PIN" }, &mut |ui| {
                         if on {
                             if button(ui, "Turn off", None, Bk::Bad, 30.0, false).clicked() { store::clear_hello(); hello::delete(); self.flash("WINDOWS HELLO TURNED OFF", false); }

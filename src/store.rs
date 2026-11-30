@@ -83,18 +83,22 @@ pub fn write_hello(w: &HelloWrap) {
 pub fn clear_hello() { let _ = fs::remove_file(hello_path()); }
 
 /// Writes a timestamped copy into `dir` at most once an hour; keeps the newest `keep`.
-pub fn auto_backup(dir: &Path, blob: &Blob, keep: usize) -> Result<bool, String> {
+/// Backups of the default vault are `nxt-vault-auto-<time>`; any other vault file gets its own
+/// name (`nxt-vault-<file>-auto-<time>`), so opening a second vault never pushes out the first's.
+pub fn auto_backup(dir: &Path, vault: &Path, blob: &Blob, keep: usize) -> Result<bool, String> {
+    let stem: String = vault.file_stem().and_then(|s| s.to_str()).unwrap_or("vault").chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
+    let prefix = if stem.is_empty() || stem == "vault" { "nxt-vault-auto-".to_string() } else { format!("nxt-vault-{stem}-auto-") };
     fs::create_dir_all(dir).map_err(|e| format!("BACKUP FOLDER: {e}").to_uppercase())?;
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(dir).map_err(|e| e.to_string())?
         .filter_map(|e| e.ok()).map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with("nxt-vault-auto-") && n.ends_with(".nxtvault")).unwrap_or(false))
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with(&prefix) && n.ends_with(".nxtvault")).unwrap_or(false))
         .filter_map(|p| fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (t, p))).collect();
     files.sort();
     if let Some((t, _)) = files.last() {
         if t.elapsed().map(|e| e.as_secs() < 3600).unwrap_or(false) { return Ok(false); }
     }
     let stamp: String = blob.saved.clone().unwrap_or_default().chars().take(19).map(|c| if c == ':' || c == 'T' { '-' } else { c }).collect();
-    let name = dir.join(format!("nxt-vault-auto-{stamp}.nxtvault"));
+    let name = dir.join(format!("{prefix}{stamp}.nxtvault"));
     write_atomic(&name, &serde_json::to_vec(blob).unwrap_or_default()).map_err(|e| format!("AUTO-BACKUP FAILED: {e}").to_uppercase())?;
     files.push((std::time::SystemTime::now(), name));
     while files.len() > keep { let (_, p) = files.remove(0); let _ = fs::remove_file(p); }

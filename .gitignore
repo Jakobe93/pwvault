@@ -2,3 +2,4 @@
 *.nxtvault
 *.nxtvault.bak
 *.tmp
+!docs/demo/demo.nxtvault
