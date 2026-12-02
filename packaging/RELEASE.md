@@ -4,6 +4,11 @@ The first time you run it, Windows SmartScreen may warn you because the app isn'
 
 Your vault stays in `Documents\NXT Vault\`. Replacing the .exe with a newer one keeps your vault and settings.
 
+New in 0.3.3:
+- **Copied passwords stay out of Windows clipboard history (Win+V) and cloud clipboard sync.** Only the place you paste into ever sees them.
+- **Backup reminder:** the Health tab warns when the vault hasn't been backed up in 30 days, with a button to turn on automatic backups.
+- **Fixed:** when the app started with a PIN set, the lock screen could redraw nonstop. That wasted CPU and, on some systems, ignored your typing.
+
 New in 0.3.2:
 - **Opening another vault file keeps your PIN and Windows Hello.** They stay with the vault they were set up for, and switching back brings them back.
 - Automatic backups of a different vault file get their own names, so they can't push out your vault's last 10.

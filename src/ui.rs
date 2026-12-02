@@ -208,6 +208,16 @@ fn ibtn(ui: &mut Ui, icon: Ic, tip: &str, col: Option<Color32>) -> Response {
     paint_icon(ui.painter(), Rect::from_center_size(rect.center(), vec2(18.0, 18.0)), icon, c);
     resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
+/// Puts text on the clipboard. On Windows it is marked so clipboard history (Win+V), cloud
+/// clipboard sync and clipboard managers don't keep it: only the paste target ever sees it.
+fn put_clip(text: &str) -> bool {
+    let Ok(mut cb) = arboard::Clipboard::new() else { return false };
+    #[cfg(windows)]
+    { use arboard::SetExtWindows; cb.set().exclude_from_monitoring().text(text.to_string()).is_ok() }
+    #[cfg(not(windows))]
+    { cb.set_text(text.to_string()).is_ok() }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Wb { Min, Max, Restore, Close }
 /// Minimise / maximise / close, drawn in the app's style (the window has no Windows frame).
@@ -375,6 +385,11 @@ pub struct App {
     styled: bool,
     /// (vault file, its salt) for the lock screen, so it reads the file once, not every frame
     salt_cache: Option<(PathBuf, String)>,
+    /// (checked at, days since the last backup; None = never), refreshed every minute
+    backup_cache: Option<(Instant, Option<u64>)>,
+    /// Put the cursor in the PIN box on the next frame (once: asking every frame keeps the
+    /// app redrawing nonstop while the window doesn't have focus, e.g. hidden in the tray).
+    pin_focus: bool,
 }
 
 impl App {
@@ -387,7 +402,7 @@ impl App {
             gopts: GenOpts::default(), gen_out: String::new(), gen_hist: vec![], gen_count: 1, gen_batch: vec![], dlg: None, toast: None,
             last_input: Instant::now(), clip_token: Arc::new(AtomicU64::new(0)), focus_search: false, blocked: None,
             hotkey: None, hk_flag: Arc::new(AtomicBool::new(false)), tray: None, tray_sig: Arc::new(AtomicU8::new(0)), quick: false, allow_close: false,
-            ctx: cc.egui_ctx.clone(), breach: None, hist_open: false, hist_reveal: HashSet::new(), styled: false, salt_cache: None,
+            ctx: cc.egui_ctx.clone(), breach: None, hist_open: false, hist_reveal: HashSet::new(), styled: false, salt_cache: None, backup_cache: None, pin_focus: true,
         };
         a.gen_out = c::generate(&a.gopts, &a.words);
         crate::winstyle::set_ctx(&a.ctx);
@@ -493,6 +508,28 @@ impl App {
     fn pin_here(&mut self) -> Option<c::PinWrap> { let s = self.cur_salt()?; store::read_pin().filter(|w| w.vsalt == s) }
     fn hello_here(&mut self) -> bool { let Some(s) = self.cur_salt() else { return false }; store::read_hello().map(|w| w.vsalt == s).unwrap_or(false) }
 
+    /* ------------------------------------------------------- backup reminder */
+    /// Days since the vault was last backed up, automatically or by hand. None = never.
+    fn backup_days(&mut self) -> Option<u64> {
+        if let Some((at, d)) = self.backup_cache { if at.elapsed() < Duration::from_secs(60) { return d; } }
+        let now = std::time::SystemTime::now();
+        let auto = self.cfg.backup_dir.as_ref().and_then(|d| store::newest_auto_backup(d, &self.path()))
+            .and_then(|t| now.duration_since(t).ok()).map(|d| d.as_secs());
+        let manual = self.cfg.last_manual_backup.and_then(|t| now.duration_since(std::time::UNIX_EPOCH).ok().map(|n| n.as_secs().saturating_sub(t)));
+        let secs = match (auto, manual) { (Some(a), Some(m)) => Some(a.min(m)), (a, m) => a.or(m) };
+        let days = secs.map(|s| s / 86_400);
+        self.backup_cache = Some((Instant::now(), days));
+        days
+    }
+    /// True when there are items and no backup in the last 30 days.
+    fn backup_overdue(&mut self) -> bool { !self.items().is_empty() && self.backup_days().map(|d| d >= 30).unwrap_or(true) }
+    fn choose_backup_folder(&mut self) {
+        let Some(d) = rfd::FileDialog::new().pick_folder() else { return };
+        self.cfg.backup_dir = Some(d); store::save_config(&self.cfg); self.backup_cache = None;
+        if let Ok(Some(b)) = store::read_blob(&self.path()) { self.auto_backup(&b); }
+        self.flash("AUTOMATIC BACKUPS ON", false);
+    }
+
     /// Weak / reused / old from the health check, plus breached from the last breach check.
     fn all_flags(&self) -> BTreeMap<String, Vec<&'static str>> {
         let mut f = c::health(self.items()).flags;
@@ -502,7 +539,7 @@ impl App {
 
     fn lock(&mut self, note: &str) {
         self.sess = None; self.edit = None; self.dlg = None; self.detail = false; self.sel = None; self.reveal.clear();
-        self.gen_hist.clear(); self.gen_batch.clear(); self.pw.clear(); self.pw2.clear(); self.pin.clear(); self.use_pw = false; self.blocked = None;
+        self.gen_hist.clear(); self.gen_batch.clear(); self.pw.clear(); self.pw2.clear(); self.pin.clear(); self.use_pw = false; self.blocked = None; self.pin_focus = true;
         self.note = note.into(); self.note_err = false; self.tab = Tab::Vault; self.q.clear();
         self.breach = None; self.hist_open = false; self.hist_reveal.clear(); self.salt_cache = None;
     }
@@ -533,13 +570,17 @@ impl App {
     }
     fn auto_backup(&mut self, blob: &c::Blob) {
         if let Some(dir) = self.cfg.backup_dir.clone() {
-            if let Err(e) = store::auto_backup(&dir, &self.path(), blob, 10) { self.toast = Some((e, true, Instant::now())); }
+            match store::auto_backup(&dir, &self.path(), blob, 10) {
+                Ok(true) => self.backup_cache = None,
+                Ok(false) => {}
+                Err(e) => self.toast = Some((e, true, Instant::now())),
+            }
         }
     }
 
     /* ------------------------------------------------------------ clipboard */
     fn copy(&mut self, text: &str, what: &str) {
-        let ok = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_string())).is_ok();
+        let ok = put_clip(text);
         if !ok { return self.flash("COPY FAILED", true); }
         let secs = self.sess.as_ref().map(|s| s.vault.settings.clip).unwrap_or(30);
         self.flash(&if secs > 0 { format!("COPIED {what} · CLEARS IN {secs}S") } else { format!("COPIED {what}") }, false);
@@ -551,7 +592,7 @@ impl App {
                 std::thread::sleep(Duration::from_secs(secs as u64));
                 if token.load(Ordering::SeqCst) != tok { return; }
                 if let Ok(mut cb) = arboard::Clipboard::new() {
-                    if cb.get_text().map(|t| t == copied).unwrap_or(false) { let _ = cb.set_text(String::new()); }
+                    if cb.get_text().map(|t| t == copied).unwrap_or(false) { drop(cb); put_clip(""); }
                 }
             });
         }
@@ -576,7 +617,7 @@ impl App {
                         if self.quick { self.focus_search = true; }
                         if let Ok(Some(b)) = store::read_blob(&self.path()) { self.auto_backup(&b); }
                     }
-                    Job::Wrong(m) => { self.note = m; self.note_err = true; self.pin.clear(); self.pw.clear(); }
+                    Job::Wrong(m) => { self.note = m; self.note_err = true; self.pin.clear(); self.pw.clear(); self.pin_focus = true; }
                     Job::PinGone(m) => { self.note = m; self.note_err = true; self.pin.clear(); self.use_pw = true; }
                     Job::PinSet(r) => match r {
                         Ok(()) => { self.dlg = None; self.flash("PIN SET · WORKS ON THIS PC ONLY", false); }
@@ -852,7 +893,7 @@ impl App {
                     .hint_text(RichText::new("PIN").color(INK4).font(FontId::new(18.0, bold())))
                     .desired_width(ui.available_width()).margin(Margin::symmetric(10, 10)).background_color(FIELD).interactive(!busy));
                 self.pin.retain(|ch| ch.is_ascii_digit());
-                if !busy && !r.has_focus() && self.dlg.is_none() && !hello_ok { r.request_focus(); }
+                if self.pin_focus && !busy && self.dlg.is_none() && !hello_ok { r.request_focus(); self.pin_focus = false; }
                 if self.pin.len() == pin_len && before != pin_len { submit = true; }
             } else {
                 ui.horizontal(|ui| {
@@ -894,7 +935,7 @@ impl App {
                 if pin_mode {
                     if button(ui, "Use master password", Some(Ic::Key), Bk::Ghost, 30.0, false).clicked() { self.use_pw = true; self.note.clear(); }
                 } else if pin_here.is_some() {
-                    if button(ui, "Use PIN", Some(Ic::Lock), Bk::Ghost, 30.0, false).clicked() { self.use_pw = false; self.note.clear(); }
+                    if button(ui, "Use PIN", Some(Ic::Lock), Bk::Ghost, 30.0, false).clicked() { self.use_pw = false; self.note.clear(); self.pin_focus = true; }
                 }
                 if button(ui, "Open a vault file…", Some(Ic::Folder), Bk::Ghost, 30.0, false).clicked() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("NXT Vault", &["nxtvault", "json"]).pick_file() {
@@ -983,7 +1024,7 @@ impl App {
         });
         if self.sess.is_none() { return; }
         egui::Panel::bottom("tabs").frame(Frame::new().fill(HEAD).stroke(Stroke::new(1.0, LINE))).exact_size(58.0).show(ui, |ui| {
-            let issues = self.all_flags().len();
+            let issues = self.all_flags().len() + self.backup_overdue() as usize;
             let w = ui.available_width() / 4.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -1538,10 +1579,30 @@ impl App {
         let flags = self.all_flags();
         let breached = self.breach.as_ref().map(|b| b.values().filter(|n| **n > 0).count());
         let mut do_check = false;
+        let overdue = self.backup_overdue();
+        let bdays = self.backup_days();
+        let has_dir = self.cfg.backup_dir.clone();
+        let (mut pick_dir, mut show_dir) = (false, false);
         let col = if h.score >= 90 { GOOD } else if h.score >= 60 { AMBER } else { BAD };
         let mut goto = None;
         ScrollArea::vertical().id_salt("health").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
+            if overdue {
+                Frame::new().fill(BAD_BG).stroke(Stroke::new(1.0, BAD_LINE)).corner_radius(CornerRadius::same(R)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(caps(&match bdays { None => "No backup yet".to_string(), Some(d) => format!("No backup in {d} days") }, 14.0, BAD_INK));
+                    let msg = match &has_dir {
+                        Some(d) => format!("Automatic backups to {} haven't worked lately. Is that folder or PC still there?", d.display()),
+                        None => "If this PC's drive fails, every password goes with it. Turn on automatic backups to a folder you choose, ideally on another drive or your other PC.".into(),
+                    };
+                    ui.add(egui::Label::new(RichText::new(msg).color(INK2).size(13.5)).wrap());
+                    ui.horizontal(|ui| {
+                        if button(ui, if has_dir.is_some() { "Choose another folder" } else { "Turn on automatic backups" }, Some(Ic::Folder), Bk::Plain, 32.0, false).clicked() { pick_dir = true; }
+                        if has_dir.is_some() && button(ui, "", Some(Ic::Folder), Bk::Plain, 32.0, false).on_hover_text("Show in Explorer").clicked() { show_dir = true; }
+                    });
+                });
+            }
             group_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 Frame::new().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
@@ -1604,6 +1665,8 @@ impl App {
         });
         if let Some(id) = goto { self.cat = "all".into(); self.q.clear(); self.sel = Some(id); self.detail = true; self.tab = Tab::Vault; }
         if do_check { self.check_breaches(); }
+        if pick_dir { self.choose_backup_folder(); }
+        if show_dir { if let Some(d) = has_dir { store::open_folder(&d); } }
     }
 
     /* ------------------------------------------------------------- settings */
@@ -1698,7 +1761,7 @@ impl App {
                     }
                 });
                 if let Some(v) = bchange {
-                    self.cfg.backup_dir = v; store::save_config(&self.cfg);
+                    self.cfg.backup_dir = v; store::save_config(&self.cfg); self.backup_cache = None;
                     if self.cfg.backup_dir.is_some() { if let Ok(Some(b)) = store::read_blob(&path) { self.auto_backup(&b); } self.flash("AUTOMATIC BACKUPS ON", false); } else { self.flash("AUTOMATIC BACKUPS OFF", false); }
                 }
                 row(ui, "Restore", "Replace this vault with a backup", &mut |ui| {
@@ -1753,7 +1816,14 @@ impl App {
         let Some(p) = rfd::FileDialog::new().set_file_name(&name).add_filter("Backup", &["json"]).save_file() else { return };
         let Some(s) = self.sess.as_ref() else { return };
         let blob = c::seal(&s.key, &s.salt, s.iter, &s.vault);
-        match std::fs::write(&p, serde_json::to_vec(&blob).unwrap_or_default()) { Ok(()) => self.flash("BACKUP SAVED", false), Err(e) => self.flash(&format!("BACKUP FAILED: {e}"), true) }
+        match std::fs::write(&p, serde_json::to_vec(&blob).unwrap_or_default()) {
+            Ok(()) => {
+                self.cfg.last_manual_backup = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs());
+                store::save_config(&self.cfg); self.backup_cache = None;
+                self.flash("BACKUP SAVED", false)
+            }
+            Err(e) => self.flash(&format!("BACKUP FAILED: {e}"), true),
+        }
     }
     fn import_csv(&mut self) {
         let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).pick_file() else { return };
@@ -1857,7 +1927,7 @@ impl App {
                     ui.label(caps("Save generator preset", 19.0, INK));
                     ui.label(RichText::new("Saves the current length, character choices and mode under a name, e.g. Bank, Steam or Wi-Fi.").color(INK3).size(14.5));
                     lbl(ui, "Name"); let r = input(ui, name, "e.g. Bank", false, false, "preset");
-                    if !r.has_focus() && name.is_empty() { r.request_focus(); }
+                    if name.is_empty() && !ui.memory(|m| m.focused().is_some()) { r.request_focus(); }
                     if enter { submit = true; }
                     (String::new(), "Save".into(), false)
                 }

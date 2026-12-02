@@ -34,6 +34,8 @@ automatic backups of the demo get their own file names (`nxt-vault-demo-auto-…
 - **Windows Hello unlock:** per PC; a Hello key signs a stored challenge, and the signature unwraps the vault key.
 - **One window, one copy:** no Windows title bar (the header is the title bar); launching again focuses the open copy.
 - **Quick search:** `Ctrl+Shift+Space` from anywhere, type, `Enter` copies the password. Lives in the tray.
+- **Clipboard:** copies are kept out of Windows clipboard history and cloud sync, and clear after 30 s.
+- **Backup reminder:** Health warns when there's been no backup in 30 days.
 - **Password history:** the last 10 passwords of each item.
 - **Automatic backups:** encrypted copies to a folder you pick, at most hourly, last 10 kept.
 - **Breach check (optional):** Have I Been Pwned range API (k-anonymity: only 5 hex characters of each SHA-1 leave the PC).

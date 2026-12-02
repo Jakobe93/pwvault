@@ -32,9 +32,12 @@ pub struct Config {
     /// Ctrl+Shift+Space quick search; keeps the app in the tray when the window is closed.
     #[serde(default = "yes")]
     pub quick: bool,
+    /// When a backup was last saved by hand (Settings → Backup), unix seconds.
+    #[serde(default)]
+    pub last_manual_backup: Option<u64>,
 }
 impl Default for Config {
-    fn default() -> Self { Config { vault_path: None, backup_dir: None, quick: true } }
+    fn default() -> Self { Config { vault_path: None, backup_dir: None, quick: true, last_manual_backup: None } }
 }
 impl Config {
     pub fn path(&self) -> PathBuf { self.vault_path.clone().unwrap_or_else(default_vault_path) }
@@ -86,14 +89,9 @@ pub fn clear_hello() { let _ = fs::remove_file(hello_path()); }
 /// Backups of the default vault are `nxt-vault-auto-<time>`; any other vault file gets its own
 /// name (`nxt-vault-<file>-auto-<time>`), so opening a second vault never pushes out the first's.
 pub fn auto_backup(dir: &Path, vault: &Path, blob: &Blob, keep: usize) -> Result<bool, String> {
-    let stem: String = vault.file_stem().and_then(|s| s.to_str()).unwrap_or("vault").chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
-    let prefix = if stem.is_empty() || stem == "vault" { "nxt-vault-auto-".to_string() } else { format!("nxt-vault-{stem}-auto-") };
+    let prefix = backup_prefix(vault);
     fs::create_dir_all(dir).map_err(|e| format!("BACKUP FOLDER: {e}").to_uppercase())?;
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(dir).map_err(|e| e.to_string())?
-        .filter_map(|e| e.ok()).map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with(&prefix) && n.ends_with(".nxtvault")).unwrap_or(false))
-        .filter_map(|p| fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (t, p))).collect();
-    files.sort();
+    let mut files = auto_backups(dir, &prefix).map_err(|e| e.to_string())?;
     if let Some((t, _)) = files.last() {
         if t.elapsed().map(|e| e.as_secs() < 3600).unwrap_or(false) { return Ok(false); }
     }
@@ -103,6 +101,24 @@ pub fn auto_backup(dir: &Path, vault: &Path, blob: &Blob, keep: usize) -> Result
     files.push((std::time::SystemTime::now(), name));
     while files.len() > keep { let (_, p) = files.remove(0); let _ = fs::remove_file(p); }
     Ok(true)
+}
+
+fn backup_prefix(vault: &Path) -> String {
+    let stem: String = vault.file_stem().and_then(|s| s.to_str()).unwrap_or("vault").chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
+    if stem.is_empty() || stem == "vault" { "nxt-vault-auto-".to_string() } else { format!("nxt-vault-{stem}-auto-") }
+}
+/// This vault's automatic backups in `dir`, oldest first.
+fn auto_backups(dir: &Path, prefix: &str) -> std::io::Result<Vec<(std::time::SystemTime, PathBuf)>> {
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok()).map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with(prefix) && n.ends_with(".nxtvault")).unwrap_or(false))
+        .filter_map(|p| fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (t, p))).collect();
+    files.sort();
+    Ok(files)
+}
+/// Time of this vault's newest automatic backup in `dir` (None if there is none or the folder is unreachable).
+pub fn newest_auto_backup(dir: &Path, vault: &Path) -> Option<std::time::SystemTime> {
+    auto_backups(dir, &backup_prefix(vault)).ok()?.last().map(|(t, _)| *t)
 }
 
 pub fn open_folder(path: &Path) {
