@@ -4,7 +4,7 @@
 
 use crate::core::{self as c, FieldKind, GenOpts, Item, Key, Vault};
 use crate::store;
-use crate::{hello, tray};
+use crate::{hello, tray, update};
 use global_hotkey::{hotkey::{Code, HotKey, Modifiers}, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8};
@@ -390,7 +390,18 @@ pub struct App {
     /// Put the cursor in the PIN box on the next frame (once: asking every frame keeps the
     /// app redrawing nonstop while the window doesn't have focus, e.g. hidden in the tray).
     pin_focus: bool,
+    /// A newer version, once a check found one.
+    update: Option<update::Release>,
+    /// Result of the last check or install attempt, for Settings.
+    upd_note: Option<(String, bool)>,
+    upd_rx: Option<std::sync::mpsc::Receiver<Upd>>,
+    upd_installing: bool,
+    upd_auto_at: Instant,
 }
+
+enum Upd { Checked(Result<Option<update::Release>, String>, bool), Installed(Result<PathBuf, String>) }
+
+fn unix_now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -402,7 +413,7 @@ impl App {
             gopts: GenOpts::default(), gen_out: String::new(), gen_hist: vec![], gen_count: 1, gen_batch: vec![], dlg: None, toast: None,
             last_input: Instant::now(), clip_token: Arc::new(AtomicU64::new(0)), focus_search: false, blocked: None,
             hotkey: None, hk_flag: Arc::new(AtomicBool::new(false)), tray: None, tray_sig: Arc::new(AtomicU8::new(0)), quick: false, allow_close: false,
-            ctx: cc.egui_ctx.clone(), breach: None, hist_open: false, hist_reveal: HashSet::new(), styled: false, salt_cache: None, backup_cache: None, pin_focus: true,
+            ctx: cc.egui_ctx.clone(), breach: None, hist_open: false, hist_reveal: HashSet::new(), styled: false, salt_cache: None, backup_cache: None, pin_focus: true, update: None, upd_note: None, upd_rx: None, upd_installing: false, upd_auto_at: Instant::now() - Duration::from_secs(7200),
         };
         a.gen_out = c::generate(&a.gopts, &a.words);
         crate::winstyle::set_ctx(&a.ctx);
@@ -507,6 +518,53 @@ impl App {
     /// alone, so switching back brings the PIN back.
     fn pin_here(&mut self) -> Option<c::PinWrap> { let s = self.cur_salt()?; store::read_pin().filter(|w| w.vsalt == s) }
     fn hello_here(&mut self) -> bool { let Some(s) = self.cur_salt() else { return false }; store::read_hello().map(|w| w.vsalt == s).unwrap_or(false) }
+
+    /* ---------------------------------------------------------------- updates */
+    /// Looks for a new version in the background. `auto` = the daily check: quiet on failure.
+    fn check_update(&mut self, auto: bool) {
+        if self.upd_rx.is_some() { return; }
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || { let _ = tx.send(Upd::Checked(update::check(), auto)); ctx.request_repaint(); });
+        self.upd_rx = Some(rx);
+        if !auto { self.upd_note = Some(("Checking…".into(), false)); }
+    }
+    fn install_update(&mut self) {
+        let Some(r) = self.update.clone() else { return };
+        if self.upd_rx.is_some() { return; }
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || { let _ = tx.send(Upd::Installed(update::install(&r))); ctx.request_repaint(); });
+        self.upd_rx = Some(rx); self.upd_installing = true;
+        self.upd_note = Some((format!("Downloading {}…", self.update.as_ref().map(|u| u.version.as_str()).unwrap_or("")), false));
+    }
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        // the daily check: due once a day, looked at hourly so a PC that stays on still gets it
+        if self.cfg.auto_update && self.upd_rx.is_none() && self.update.is_none() && self.upd_auto_at.elapsed() > Duration::from_secs(3600) {
+            self.upd_auto_at = Instant::now();
+            if self.cfg.update_checked.map(|t| unix_now().saturating_sub(t) > 86_400).unwrap_or(true) { self.check_update(true); }
+        }
+        let Some(rx) = &self.upd_rx else { return };
+        let Ok(m) = rx.try_recv() else { return };
+        self.upd_rx = None;
+        match m {
+            Upd::Checked(r, auto) => match r {
+                Ok(found) => {
+                    self.cfg.update_checked = Some(unix_now()); store::save_config(&self.cfg);
+                    self.upd_note = if found.is_none() { Some(("Up to date".into(), false)) } else { None };
+                    self.update = found;
+                }
+                Err(e) => if !auto { self.upd_note = Some((e, true)); },
+            },
+            Upd::Installed(r) => { self.upd_installing = false; match r {
+                Ok(exe) => match std::process::Command::new(&exe).arg("--updated").spawn() {
+                    Ok(_) => { self.lock(""); self.allow_close = true; ctx.send_viewport_cmd(ViewportCommand::Close); }
+                    Err(e) => self.upd_note = Some((format!("UPDATED · RESTART NXT VAULT TO FINISH ({e})"), true)),
+                },
+                Err(e) => self.upd_note = Some((e, true)),
+            } }
+        }
+    }
 
     /* ------------------------------------------------------- backup reminder */
     /// Days since the vault was last backed up, automatically or by hand. None = never.
@@ -816,6 +874,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if !self.styled { crate::winstyle::apply(frame); self.styled = true; }
         self.poll_job(ctx);
+        self.poll_update(ctx);
         if self.hk_flag.swap(false, Ordering::SeqCst) { self.show_quick(); }
         if crate::winstyle::SHOW.swap(false, Ordering::SeqCst) { self.show_window(); }
         match tray::take(&self.tray_sig) {
@@ -1037,6 +1096,7 @@ impl App {
                     let g = ui.painter().layout_job(caps(name, 10.5, col));
                     ui.painter().galley(pos2(r.center().x - g.size().x / 2.0, r.center().y + 6.0), g, col);
                     if t == Tab::Health && issues > 0 { ui.painter().circle_filled(r.center() + vec2(11.0, -15.0), 3.5, BAD); }
+                    if t == Tab::Settings && self.update.is_some() { ui.painter().circle_filled(r.center() + vec2(11.0, -15.0), 3.5, CYAN); }
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { if self.edit.is_none() || t == Tab::Vault { self.tab = t; } }
                 }
             });
@@ -1787,12 +1847,44 @@ impl App {
 
             group_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                head(ui, "Updates");
+                let (avail, note, busy, inst) = (self.update.clone(), self.upd_note.clone(), self.upd_rx.is_some(), self.upd_installing);
+                let checked = self.cfg.update_checked.map(|t| c::ago(t as f64 * 1000.0).to_lowercase());
+                // errors go on their own line below the row, so they never crowd the buttons
+                let sub = match (&avail, &note) {
+                    (_, Some((n, false))) => n.clone(),
+                    (Some(r), _) => format!("{} is out", r.version),
+                    (None, _) => match &checked { Some(a) => format!("Up to date · checked {a}"), None => "Not checked yet".into() },
+                };
+                let (mut go, mut chk) = (false, false);
+                row(ui, &format!("Version {}", update::current()), &sub, &mut |ui| {
+                    if let Some(r) = &avail {
+                        if update::can_install() {
+                            if ui.add_enabled_ui(!busy, |ui| button(ui, if inst { "Updating…" } else { "Update now" }, Some(Ic::Down), Bk::Go, 30.0, false)).inner.clicked() { go = true; }
+                        }
+                        if !r.page.is_empty() { ui.hyperlink_to(RichText::new("WHAT'S NEW").color(CYAN_T).size(12.0), &r.page); }
+                    } else if ui.add_enabled_ui(!busy, |ui| button(ui, if busy { "Checking…" } else { "Check now" }, None, Bk::Plain, 30.0, false)).inner.clicked() { chk = true; }
+                });
+                if let Some((n, true)) = &note {
+                    Frame::new().inner_margin(Margin { left: 12, right: 12, top: 0, bottom: 8 }).show(ui, |ui| ui.add(egui::Label::new(RichText::new(n).color(BAD_INK).size(13.0)).wrap()));
+                }
+                let mut auto = None;
+                row(ui, "Check automatically", "Once a day, from GitHub", &mut |ui| {
+                    if let Some(i) = seg(ui, &["On", "Off"], Some(if self.cfg.auto_update { 0 } else { 1 }), false) { auto = Some(i == 0); }
+                });
+                if let Some(v) = auto { self.cfg.auto_update = v; store::save_config(&self.cfg); }
+                if go { self.install_update(); }
+                if chk { self.check_update(false); }
+            });
+
+            group_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 head(ui, "Danger zone");
                 row(ui, "Delete vault", "Erases the vault file and this PC's PIN", &mut |ui| {
                     if button(ui, "Delete", Some(Ic::Trash), Bk::Bad, 30.0, false).clicked() { self.dlg = Some(Dlg::Wipe { typed: String::new(), err: String::new() }); }
                 });
             });
-            ui.vertical_centered(|ui| { ui.label(RichText::new(format!("NXT Vault {} · offline · no account", env!("CARGO_PKG_VERSION"))).color(INK4).size(12.5)); });
+            ui.vertical_centered(|ui| { ui.label(RichText::new(format!("NXT Vault {} · no account", env!("CARGO_PKG_VERSION"))).color(INK4).size(12.5)); });
         });
     }
 

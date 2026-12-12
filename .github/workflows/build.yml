@@ -28,6 +28,9 @@ jobs:
           Copy-Item target/release/nxt-vault.exe "dist/NXT-Vault/NXT Vault.exe"
           Copy-Item packaging/README.txt, assets/Rajdhani-LICENSE.txt dist/NXT-Vault/
           Compress-Archive -Path dist/NXT-Vault -DestinationPath dist/NXT-Vault-windows.zip
+          # the app's updater refuses a download that doesn't match this
+          $h = (Get-FileHash dist/NXT-Vault-windows.zip -Algorithm SHA256).Hash.ToLower()
+          Set-Content -NoNewline -Path dist/NXT-Vault-windows.zip.sha256 -Value "$h  NXT-Vault-windows.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: NXT-Vault-windows
@@ -39,8 +42,8 @@ jobs:
         run: |
           v="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           if gh release view "$v" >/dev/null 2>&1; then
-            gh release upload "$v" dist/NXT-Vault-windows.zip --clobber
+            gh release upload "$v" dist/NXT-Vault-windows.zip dist/NXT-Vault-windows.zip.sha256 --clobber
           else
-            gh release create "$v" dist/NXT-Vault-windows.zip --target "$GITHUB_SHA" \
+            gh release create "$v" dist/NXT-Vault-windows.zip dist/NXT-Vault-windows.zip.sha256 --target "$GITHUB_SHA" \
               --title "NXT Vault ${v#v}" --notes-file packaging/RELEASE.md
           fi

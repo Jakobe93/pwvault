@@ -5,12 +5,14 @@ mod core;
 mod hello;
 mod store;
 mod tray;
+mod update;
 mod winstyle;
 mod ui;
 
 fn main() -> eframe::Result {
     // Already open (maybe in the tray)? That copy comes forward; this one stops here.
     if !winstyle::first_instance() { return Ok(()); }
+    update::cleanup(); // the version an update replaced
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
     let mut vp = eframe::egui::ViewportBuilder::default()
         .with_title("NXT Vault")

@@ -1,7 +1,7 @@
 # NXT Vault (pwvault)
 
 A small offline password manager for Windows, written in Rust with egui.
-One `.exe`, no installer, no account. Nothing goes online except the optional breach check.
+One `.exe`, no installer, no account. Nothing goes online except the optional breach check and the update check (once a day, can be turned off).
 
 ![NXT Vault: vault list, item with a 2FA code, generator making 5 at once, health with a breach check](docs/screenshots/hero.png)
 
@@ -34,6 +34,7 @@ automatic backups of the demo get their own file names (`nxt-vault-demo-auto-…
 - **Windows Hello unlock:** per PC; a Hello key signs a stored challenge, and the signature unwraps the vault key.
 - **One window, one copy:** no Windows title bar (the header is the title bar); launching again focuses the open copy.
 - **Quick search:** `Ctrl+Shift+Space` from anywhere, type, `Enter` copies the password. Lives in the tray.
+- **Updates:** Settings → Updates installs new releases in one click; each download is checked against its SHA-256 before the exe is swapped.
 - **Clipboard:** copies are kept out of Windows clipboard history and cloud sync, and clear after 30 s.
 - **Backup reminder:** Health warns when there's been no backup in 30 days.
 - **Password history:** the last 10 passwords of each item.

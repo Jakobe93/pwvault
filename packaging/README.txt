@@ -28,6 +28,11 @@ BREACH CHECK
   Health tab > Check now. Sends only the first 5 characters of each password's SHA-1 hash to
   haveibeenpwned.com, never the password. Nothing is sent unless you press the button.
 
+UPDATES
+  Settings > Updates > Update now. It downloads the new version from GitHub, checks it,
+  swaps NXT Vault.exe and restarts. Keep the app in a folder you own (e.g. Documents),
+  not Program Files, so it can replace itself.
+
 SECURITY
   AES-256-GCM, key from your master password via PBKDF2-SHA256 (600,000 rounds).
   Same file format as the NXT Vault web apps: backups move between them.

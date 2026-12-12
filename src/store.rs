@@ -35,9 +35,15 @@ pub struct Config {
     /// When a backup was last saved by hand (Settings → Backup), unix seconds.
     #[serde(default)]
     pub last_manual_backup: Option<u64>,
+    /// Look for a new version once a day.
+    #[serde(default = "yes")]
+    pub auto_update: bool,
+    /// When updates were last checked, unix seconds.
+    #[serde(default)]
+    pub update_checked: Option<u64>,
 }
 impl Default for Config {
-    fn default() -> Self { Config { vault_path: None, backup_dir: None, quick: true, last_manual_backup: None } }
+    fn default() -> Self { Config { vault_path: None, backup_dir: None, quick: true, last_manual_backup: None, auto_update: true, update_checked: None } }
 }
 impl Config {
     pub fn path(&self) -> PathBuf { self.vault_path.clone().unwrap_or_else(default_vault_path) }

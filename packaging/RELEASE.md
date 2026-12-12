@@ -2,7 +2,11 @@
 
 The first time you run it, Windows SmartScreen may warn you because the app isn't code-signed. Click **More info**, then **Run anyway**.
 
-Your vault stays in `Documents\NXT Vault\`. Replacing the .exe with a newer one keeps your vault and settings.
+Your vault stays in `Documents\NXT Vault\`. From 0.4 on, updates install from **Settings → Updates**; replacing the .exe by hand also keeps your vault and settings.
+
+New in 0.4.0:
+- **Updates from inside the app:** Settings → Updates shows your version. *Update now* downloads the new version from this page, checks it against its published SHA-256 (it refuses a download that doesn't match), swaps it in and restarts. A quiet check runs once a day, and the Settings tab gets a dot when there's an update. You can turn the daily check off.
+- This is the last version you need to download by hand.
 
 New in 0.3.3:
 - **Copied passwords stay out of Windows clipboard history (Win+V) and cloud clipboard sync.** Only the place you paste into ever sees them.

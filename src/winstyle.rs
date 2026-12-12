@@ -56,14 +56,19 @@ pub fn force_show() { if let Some(c) = CTX.get() { c.request_repaint(); } }
 #[cfg(windows)]
 pub fn first_instance() -> bool {
     use windows::core::w;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject, INFINITE};
     use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
-    let Ok(ev) = (unsafe { CreateEventW(None, false, false, w!("Local\\NXTVault.SingleInstance")) }) else { return true };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    // Started by an update: the old copy is closing, so wait for it (up to 10 s) instead of waking it.
+    let updated = std::env::args().any(|a| a == "--updated");
+    let mut tries = 0;
+    let ev = loop {
+        let Ok(ev) = (unsafe { CreateEventW(None, false, false, w!("Local\\NXTVault.SingleInstance")) }) else { return true };
+        if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS { break ev; }
+        if updated && tries < 50 { unsafe { let _ = CloseHandle(ev); } tries += 1; std::thread::sleep(std::time::Duration::from_millis(200)); continue; }
         unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); let _ = SetEvent(ev); }
         return false;
-    }
+    };
     let raw = ev.0 as isize; // the handle stays open for the life of the process
     std::thread::spawn(move || loop {
         let ev = windows::Win32::Foundation::HANDLE(raw as *mut _);
